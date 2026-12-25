@@ -27,7 +27,8 @@ import { usePlusRateLimit } from "@/hooks/use-plus-rate-limit";
 // Android native hls does not seek correctly
 const USE_NATIVE_HLS = false;
 const HLS_MIME_TYPE = "application/vnd.apple.mpegurl" as const;
-const DEFAULT_MAX_BUFFER_LENGTH_S = 10;
+const DEFAULT_MAX_BUFFER_LENGTH_S = 15;
+const DEFAULT_MAX_BUFFER_SIZE_BYTES = 60 * 1000 * 1000;
 const unsupportedErrorCodes: number[] = [
   MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED,
   MediaError.MEDIA_ERR_DECODE,
@@ -40,6 +41,7 @@ export interface HlsSource {
 
 type HlsVideoPlayerProps = {
   videoRef: MutableRefObject<HTMLVideoElement | null>;
+  hlsInstanceRef?: MutableRefObject<Hls | undefined>;
   containerRef?: React.MutableRefObject<HTMLDivElement | null>;
   visible: boolean;
   currentSource: HlsSource;
@@ -63,6 +65,7 @@ type HlsVideoPlayerProps = {
   onStallStart?: () => void;
   onStallEnd?: () => void;
   onSeekStart?: () => void;
+  onSeeked?: () => void;
   onBandwidthSample?: (estimateBps: number, levelBitrateBps?: number) => void;
   onFatalNetworkError?: () => boolean;
   onFatalCodecError?: () => boolean;
@@ -76,6 +79,7 @@ type HlsVideoPlayerProps = {
 
 export default function HlsVideoPlayer({
   videoRef,
+  hlsInstanceRef,
   containerRef,
   visible,
   currentSource,
@@ -99,6 +103,7 @@ export default function HlsVideoPlayer({
   onStallStart,
   onStallEnd,
   onSeekStart,
+  onSeeked,
   onBandwidthSample,
   onFatalNetworkError,
   onFatalCodecError,
@@ -274,11 +279,14 @@ export default function HlsVideoPlayer({
       return;
     }
 
-    // Base HLS configuration
+    // Base HLS configuration: 60MB buffer keeps ~30-60s of nearby video warm
+    // in RAM for zero-request seeks, while worker demuxing keeps scrubbing smooth.
     const hlsConfig: Partial<HlsConfig> = {
       maxBufferLength: bufferLengthRef.current ?? DEFAULT_MAX_BUFFER_LENGTH_S,
-      maxBufferSize: 20 * 1000 * 1000,
+      maxBufferSize: DEFAULT_MAX_BUFFER_SIZE_BYTES,
       startPosition: currentSource.startPosition,
+      enableWorker: true,
+      startFragPrefetch: true,
     };
 
     // every quality switch and chunk change recreates the instance, so
@@ -290,6 +298,9 @@ export default function HlsVideoPlayer({
 
     const hls = new Hls(hlsConfig);
     hlsRef.current = hls;
+    if (hlsInstanceRef) {
+      hlsInstanceRef.current = hls;
+    }
     let networkRecoveryAttempts = 0;
     mediaRecoveryBudgetRef.current = 1;
     hls.on(Hls.Events.ERROR, (_event, data) => {
@@ -355,8 +366,11 @@ export default function HlsVideoPlayer({
       if (hlsRef.current) {
         hlsRef.current.destroy();
       }
+      if (hlsInstanceRef) {
+        hlsInstanceRef.current = undefined;
+      }
     };
-  }, [videoRef, hlsRef, useHlsCompat, currentSource]);
+  }, [videoRef, hlsRef, hlsInstanceRef, useHlsCompat, currentSource]);
 
   // state handling
 
@@ -667,6 +681,9 @@ export default function HlsVideoPlayer({
               // into unbuffered media would never complete
               hlsRef.current?.resumeBuffering();
               qualitySignalsRef.current.onSeekStart?.();
+            }}
+            onSeeked={() => {
+              onSeeked?.();
             }}
             onWaiting={() => {
               if (videoRef.current?.paused) {

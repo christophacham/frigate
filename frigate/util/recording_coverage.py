@@ -1,6 +1,9 @@
 """Merge main and sub stream recording rows into a unified coverage timeline."""
 
+import itertools
 import logging
+import threading
+from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any
 
@@ -11,6 +14,53 @@ logger = logging.getLogger(__name__)
 
 # intervals shorter than this are boundary artifacts, not playable content
 MIN_INTERVAL_S = 0.1
+
+_COVERAGE_CACHE_MAX_ENTRIES = 128
+_db_uid_counter = itertools.count(1)
+_coverage_cache_lock = threading.Lock()
+_coverage_cache: OrderedDict[
+    tuple[str, float, float],
+    tuple[tuple[int, int, int, int], list["CoverageInterval"]],
+] = OrderedDict()
+
+
+def get_recordings_db_version() -> tuple[int, int, int, int] | None:
+    """Return a cheap coherence token for the recordings SQLite connection.
+
+    Combines a monotonic database instance UID, per-connection epoch (so
+    reopened connections or recycled object addresses never collide),
+    same-connection write counter (total_changes), and cross-connection
+    SQLite PRAGMA data_version so cached coverage/VOD data invalidates
+    immediately on any local or cross-process write.
+    """
+    try:
+        db = Recordings._meta.database
+        if db is None:
+            return None
+        conn = db.connection()
+        total_changes = getattr(conn, "total_changes", None)
+        if total_changes is None:
+            return None
+        db_uid = getattr(db, "_frigate_cache_uid", None)
+        if db_uid is None:
+            db_uid = next(_db_uid_counter)
+            setattr(db, "_frigate_cache_uid", db_uid)
+        conn_epoch = getattr(db, "_frigate_conn_epoch", 0)
+        if getattr(db, "_frigate_last_conn", None) is not conn:
+            conn_epoch += 1
+            setattr(db, "_frigate_conn_epoch", conn_epoch)
+            setattr(db, "_frigate_last_conn", conn)
+        row = conn.execute("PRAGMA data_version").fetchone()
+        data_version = int(row[0]) if row else 0
+        return (int(db_uid), int(conn_epoch), int(total_changes), data_version)
+    except Exception:
+        return None
+
+
+def clear_coverage_cache() -> None:
+    """Clear the in-process recording coverage cache."""
+    with _coverage_cache_lock:
+        _coverage_cache.clear()
 
 
 @dataclass
@@ -87,6 +137,15 @@ def resolve_coverage(
     clamped to [after, before]. Ranges covered by neither stream produce no
     interval (a gap).
     """
+    cache_key = (camera, after, before)
+    db_version = get_recordings_db_version()
+    if db_version is not None:
+        with _coverage_cache_lock:
+            cached = _coverage_cache.get(cache_key)
+            if cached is not None and cached[0] == db_version:
+                _coverage_cache.move_to_end(cache_key)
+                return list(cached[1])
+
     main_rows = _get_rows(camera, after, before, STREAM_TYPE_MAIN)
     sub_rows = _get_rows(camera, after, before, STREAM_TYPE_SUB)
 
@@ -113,6 +172,13 @@ def resolve_coverage(
             continue
 
         intervals.append(CoverageInterval(start, end, main_row, sub_row))
+
+    if db_version is not None:
+        with _coverage_cache_lock:
+            _coverage_cache[cache_key] = (db_version, list(intervals))
+            _coverage_cache.move_to_end(cache_key)
+            while len(_coverage_cache) > _COVERAGE_CACHE_MAX_ENTRIES:
+                _coverage_cache.popitem(last=False)
 
     return intervals
 

@@ -1,11 +1,17 @@
 import { baseUrl } from "@/api/baseUrl";
+import {
+  createRecvOnlyWebRTCSession,
+  webrtcSessionPool,
+} from "@/utils/webrtcSessionPool";
 
 /**
  * Performs a real WebRTC handshake against go2rtc to verify that a media
  * connection can actually be established (validates candidates, port 8555
  * reachability, and STUN/TURN end-to-end). A success is cached for the page
- * session, and a failure for PROBE_FAILURE_TTL_MS and only for probes that
- * start from the same stream.
+ * session, and the live connected session is parked in webrtcSessionPool so
+ * the first mounting WebRtcPlayer adopts it immediately instead of repeating
+ * the handshake. A failure is cached for PROBE_FAILURE_TTL_MS and only for
+ * probes that start from the same stream.
  */
 
 export type WebRTCProbeResult = {
@@ -37,101 +43,68 @@ function runProbe(
     let settled = false;
     const wsURL = `${baseUrl.replace(/^http/, "ws")}live/webrtc/api/ws?src=${testStream}`;
 
-    const pc = new RTCPeerConnection({
-      bundlePolicy: "max-bundle",
-      iceServers,
-    });
-    let ws: WebSocket | null = null;
+    let session: ReturnType<typeof createRecvOnlyWebRTCSession> | null = null;
 
-    const cleanup = (result: WebRTCProbeResult) => {
+    const finish = (result: WebRTCProbeResult, keepSession: boolean) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      try {
-        ws?.close();
-      } catch {
-        // ignore
-      }
-      try {
-        pc.close();
-      } catch {
-        // ignore
+      if (session) {
+        session.pc.removeEventListener(
+          "iceconnectionstatechange",
+          onIceStateChange,
+        );
+        if (keepSession) {
+          webrtcSessionPool.parkProbeSession(session);
+        } else {
+          session.close();
+        }
       }
       resolve(result);
     };
 
-    const fail = (detail: string) => cleanup({ ok: false, detail });
+    const fail = (detail: string) => finish({ ok: false, detail }, false);
 
     const timer = setTimeout(
       () => fail(`no ICE connection within ${timeoutMs}ms`),
       timeoutMs,
     );
 
-    pc.oniceconnectionstatechange = () => {
-      const state = pc.iceConnectionState;
+    const onIceStateChange = () => {
+      if (!session) return;
+      const state = session.pc.iceConnectionState;
       if (state === "connected" || state === "completed") {
-        cleanup({ ok: true });
+        finish({ ok: true }, true);
       } else if (state === "failed" || state === "closed") {
         fail(`ICE connection state: ${state}`);
       }
     };
 
-    pc.addTransceiver("video", { direction: "recvonly" });
-
     try {
-      ws = new WebSocket(wsURL);
+      session = createRecvOnlyWebRTCSession(testStream, wsURL, iceServers, {
+        onError: (detail) => {
+          if (detail === "WebSocket to go2rtc errored") {
+            fail(detail);
+          } else {
+            finish({ ok: false, streamError: true, detail }, false);
+          }
+        },
+        onClose: () => {
+          if (!settled && session) {
+            const state = session.pc.iceConnectionState;
+            if (state !== "connected" && state !== "completed") {
+              fail("WebSocket to go2rtc closed before ICE connected");
+            }
+          }
+        },
+      });
     } catch (err) {
       fail(`WebSocket to go2rtc could not be opened: ${describeError(err)}`);
       return;
     }
 
-    ws.addEventListener("error", () => fail("WebSocket to go2rtc errored"));
-
-    ws.addEventListener("open", () => {
-      pc.addEventListener("icecandidate", (ev) => {
-        if (!ev.candidate || !ws) return;
-        ws.send(
-          JSON.stringify({
-            type: "webrtc/candidate",
-            value: ev.candidate.candidate,
-          }),
-        );
-      });
-
-      pc.createOffer()
-        .then((offer) => pc.setLocalDescription(offer))
-        .then(() => {
-          ws?.send(
-            JSON.stringify({
-              type: "webrtc/offer",
-              value: pc.localDescription?.sdp,
-            }),
-          );
-        })
-        .catch((err) =>
-          fail(`failed to create the local offer: ${describeError(err)}`),
-        );
-    });
-
-    ws.addEventListener("message", (ev) => {
-      let msg: { type: string; value: string };
-      try {
-        msg = JSON.parse((ev as MessageEvent).data);
-      } catch {
-        return;
-      }
-      if (msg.type === "webrtc/candidate") {
-        pc.addIceCandidate({ candidate: msg.value, sdpMid: "0" }).catch((err) =>
-          fail(`remote ICE candidate rejected: ${describeError(err)}`),
-        );
-      } else if (msg.type === "webrtc/answer") {
-        pc.setRemoteDescription({ type: "answer", sdp: msg.value }).catch(
-          (err) => fail(`remote answer rejected: ${describeError(err)}`),
-        );
-      } else if (msg.type === "error") {
-        cleanup({ ok: false, streamError: true, detail: msg.value });
-      }
-    });
+    session.attachKeepaliveSink();
+    session.pc.addEventListener("iceconnectionstatechange", onIceStateChange);
   });
 }
 
@@ -207,4 +180,5 @@ export function probeWebRTCAvailability(
 /** Clears the cached probe result (e.g. when go2rtc config changes). */
 export function resetWebRTCProbe(): void {
   cachedProbe = null;
+  webrtcSessionPool.invalidate();
 }

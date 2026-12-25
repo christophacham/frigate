@@ -29,6 +29,7 @@ export type ReviewTimelineProps = {
   showExportHandles: boolean;
   handlebarTime?: number;
   setHandlebarTime?: React.Dispatch<React.SetStateAction<number>>;
+  onHandlebarScrub?: (time: number) => void;
   onHandlebarDraggingChange?: (isDragging: boolean) => void;
   onlyInitialHandlebarScroll?: boolean;
   exportStartTime?: number;
@@ -57,6 +58,7 @@ export function ReviewTimeline({
   showExportHandles = false,
   handlebarTime,
   setHandlebarTime,
+  onHandlebarScrub,
   onHandlebarDraggingChange,
   onlyInitialHandlebarScroll = false,
   exportStartTime,
@@ -136,6 +138,7 @@ export function ReviewTimeline({
     showDraggableElement: showHandlebar,
     draggableElementTime: handlebarTime,
     setDraggableElementTime: setHandlebarTime,
+    onScrubTime: onHandlebarScrub,
     alignSetTimeToSegment: true,
     initialScrollIntoViewOnly: onlyInitialHandlebarScroll,
     timelineDuration,
@@ -163,6 +166,7 @@ export function ReviewTimeline({
     draggableElementTime: exportStartTime,
     draggableElementLatestTime: paddedExportEndTime,
     setDraggableElementTime: setExportStartTime,
+    onScrubTime: onHandlebarScrub,
     timelineDuration,
     timelineStartAligned,
     isDragging: isDraggingExportStart,
@@ -188,6 +192,7 @@ export function ReviewTimeline({
     draggableElementTime: exportEndTime,
     draggableElementEarliestTime: paddedExportStartTime,
     setDraggableElementTime: setExportEndTime,
+    onScrubTime: onHandlebarScrub,
     timelineDuration,
     timelineStartAligned,
     isDragging: isDraggingExportEnd,

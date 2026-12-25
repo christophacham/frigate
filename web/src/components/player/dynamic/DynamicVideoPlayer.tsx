@@ -19,6 +19,7 @@ import { Preview } from "@/types/preview";
 import PreviewPlayer from "../PreviewPlayer";
 import { PreviewController } from "../PreviewController";
 import { DynamicVideoController } from "./DynamicVideoController";
+import Hls from "hls.js";
 import HlsVideoPlayer, { HlsSource } from "../HlsVideoPlayer";
 import { useDetailStream } from "@/context/detail-stream-context";
 import { TimeRange } from "@/types/timeline";
@@ -45,16 +46,6 @@ import { useUserPersistence } from "@/hooks/use-user-persistence";
 // forward buffer while playing the low quality stream; low bitrate makes
 // a longer buffer cheap and it rides out connection variance better
 const SUB_STREAM_BUFFER_LENGTH_S = 30;
-
-// seeks rebuild the source starting at the seek target so the vod
-// bootstrap segment ladder applies to every seek; quantizing keeps
-// seek URLs repeatable for nginx's mapping/response caches
-const SOURCE_START_GRID_S = 10;
-
-// seeks beyond this bridge the source load with the preview player (the
-// held video frame is pre-seek content); continuations (quality switch,
-// natural chunk advance) keep the held frame
-const REPOSITION_PREVIEW_THRESHOLD_S = 2;
 
 /**
  * Dynamically switches between video playback and scrubbing preview player.
@@ -120,6 +111,7 @@ export default function DynamicVideoPlayer({
   // controlling playback
 
   const playerRef = useRef<HTMLVideoElement | null>(null);
+  const hlsInstanceRef = useRef<Hls | undefined>(undefined);
   const [previewController, setPreviewController] =
     useState<PreviewController | null>(null);
   const [noRecording, setNoRecording] = useState(false);
@@ -136,6 +128,13 @@ export default function DynamicVideoPlayer({
       isScrubbing ? "scrubbing" : "playback",
       setNoRecording,
       () => {},
+      (seekSeconds) => {
+        const hls = hlsInstanceRef.current;
+        if (hls) {
+          hls.resumeBuffering();
+          hls.startLoad(seekSeconds);
+        }
+      },
     );
     // we only want to fire once when players are ready
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -146,9 +145,11 @@ export default function DynamicVideoPlayer({
       return;
     }
 
-    if (controller) {
-      onControllerReady(controller);
-    }
+    onControllerReady(controller);
+
+    return () => {
+      controller.dispose();
+    };
 
     // we only want to fire once when players are ready
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -217,53 +218,29 @@ export default function DynamicVideoPlayer({
   // playlist, so the playback effect skips its loading indicator
   const modelOnlyUpdateRef = useRef(false);
 
-  // re-anchors quality-switch rebuilds and classifies rebuilds as
-  // repositioning vs continuation
+  // re-anchors quality-switch rebuilds
   const lastPlayedTimestampRef = useRef<number | undefined>(undefined);
-
-  // start of the current source window within the chunk; undefined plays
-  // from the chunk start. Follows explicit seeks (startTimestamp),
-  // cleared when a chunk change leaves the seek target behind
-  const [sourceAfter, setSourceAfter] = useState<number | undefined>(undefined);
-
-  // adjusted during render: an effect lands one commit late, briefly
-  // painting the stale video frame between drag preview and load bridge
-  const nextSourceAfter =
-    startTimestamp !== undefined &&
-    startTimestamp > timeRange.after &&
-    startTimestamp < timeRange.before
-      ? Math.max(
-          timeRange.after,
-          Math.floor(startTimestamp / SOURCE_START_GRID_S) *
-            SOURCE_START_GRID_S,
-        )
-      : undefined;
-
-  if (nextSourceAfter !== sourceAfter) {
-    setSourceAfter(nextSourceAfter);
-
-    const lastPlayed = lastPlayedTimestampRef.current;
-    if (
-      !isLoading &&
-      startTimestamp !== undefined &&
-      lastPlayed !== undefined &&
-      Math.abs(startTimestamp - lastPlayed) > REPOSITION_PREVIEW_THRESHOLD_S
-    ) {
-      setIsLoading(true);
-    }
-  }
 
   // the release anchor lands one commit after isScrubbing flips false
   // (the view writes playbackStart from an effect), which would flash
-  // the stale frame; hold one commit. The clearing effect runs before
-  // the parent's release effect, so clear and anchor batch into one render
+  // the stale frame; hold one commit unless the hidden player already
+  // pre-decoded the target frame during scrubbing.
   const [releaseHold, setReleaseHold] = useState(false);
   const [wasScrubbing, setWasScrubbing] = useState(isScrubbing);
+
+  const [isSeekingUnbuffered, setIsSeekingUnbuffered] = useState(false);
 
   if (isScrubbing !== wasScrubbing) {
     setWasScrubbing(isScrubbing);
     if (!isScrubbing) {
-      setReleaseHold(true);
+      const preDecoded =
+        startTimestamp !== undefined &&
+        controller?.isDecodedNearTime(startTimestamp) === true;
+      if (!preDecoded) {
+        setReleaseHold(true);
+      }
+    } else if (isSeekingUnbuffered) {
+      setIsSeekingUnbuffered(false);
     }
   }
 
@@ -273,24 +250,21 @@ export default function DynamicVideoPlayer({
     }
   }, [releaseHold]);
 
+  // Keep a single persistent hour-level HLS playlist across all seeks within
+  // the hour. Because nginx-vod serves 2s keyframe-aligned segments, seeking
+  // inside the hour never tears down Hls/MediaSource or re-fetches coverage,
+  // master.m3u8, index.m3u8, or init.mp4: buffered seeks complete in ~10ms
+  // and unbuffered seeks fetch only a single 2s .m4s segment.
   const recordingParams = useMemo(
     () => ({
       before: timeRange.before,
-      // clamp: during the adjust-render pass this memo can evaluate with
-      // the previous sourceAfter against a new timeRange
-      after:
-        sourceAfter !== undefined &&
-        sourceAfter > timeRange.after &&
-        sourceAfter < timeRange.before
-          ? sourceAfter
-          : timeRange.after,
+      after: timeRange.after,
       timelines: true,
     }),
-    [timeRange, sourceAfter],
+    [timeRange],
   );
 
-  // the window the current source covers; the seek model, in-range
-  // checks, and stale-report guard use this, not the chunk timeRange
+  // the window the current source covers
   const sourceTimeRange = useMemo<TimeRange>(
     () => ({ after: recordingParams.after, before: recordingParams.before }),
     [recordingParams],
@@ -648,7 +622,24 @@ export default function DynamicVideoPlayer({
 
   const onStallStart = useCallback(() => governor.stallStarted(), [governor]);
   const onStallEnd = useCallback(() => governor.stallEnded(), [governor]);
-  const onSeekStart = useCallback(() => governor.noteSeek(), [governor]);
+  const onSeekStart = useCallback(() => {
+    governor.noteSeek();
+    // Hold preview frame over the video only when seeking into unbuffered
+    // media while not dragging, so a stale pre-seek frame never flashes
+    // during the ~40ms 2s segment fetch.
+    if (
+      !isScrubbing &&
+      playerRef.current &&
+      playerRef.current.readyState < HTMLMediaElement.HAVE_FUTURE_DATA
+    ) {
+      setIsSeekingUnbuffered(true);
+    }
+  }, [governor, isScrubbing]);
+  const onSeeked = useCallback(() => {
+    setIsSeekingUnbuffered(false);
+    setIsLoading(false);
+    setIsBuffering(false);
+  }, []);
   const onFatalNetworkError = useCallback(
     () => governor.fatalNetworkError(),
     [governor],
@@ -850,8 +841,11 @@ export default function DynamicVideoPlayer({
       {source && (
         <HlsVideoPlayer
           videoRef={playerRef}
+          hlsInstanceRef={hlsInstanceRef}
           containerRef={containerRef}
-          visible={!(isScrubbing || isLoading || releaseHold)}
+          visible={
+            !(isScrubbing || isLoading || releaseHold || isSeekingUnbuffered)
+          }
           currentSource={source}
           hotKeys={hotKeys}
           supportsFullscreen={supportsFullscreen}
@@ -890,6 +884,7 @@ export default function DynamicVideoPlayer({
           onStallStart={onStallStart}
           onStallEnd={onStallEnd}
           onSeekStart={onSeekStart}
+          onSeeked={onSeeked}
           onBandwidthSample={onBandwidthSample}
           onFatalNetworkError={onFatalNetworkError}
           onFatalCodecError={onFatalCodecError}
@@ -906,7 +901,9 @@ export default function DynamicVideoPlayer({
       <PreviewPlayer
         className={cn(
           className,
-          isScrubbing || isLoading || releaseHold ? "visible" : "hidden",
+          isScrubbing || isLoading || releaseHold || isSeekingUnbuffered
+            ? "visible"
+            : "hidden",
         )}
         camera={camera}
         timeRange={timeRange}
