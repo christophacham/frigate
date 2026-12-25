@@ -1,0 +1,36 @@
+# syntax=docker/dockerfile:1.6
+# Fast TensorRT overlay build for our Frigate fork.
+# Layers this repo's built web UI, Python backend, migrations, and nginx.conf
+# onto a pinned upstream -tensorrt runtime image so CI and local builds finish
+# in ~1 minute instead of recompiling FFmpeg, OpenCV, Nginx, and TensorRT.
+
+ARG BASE_IMAGE=ghcr.io/blakeblackshear/frigate@sha256:b9e4edc201c9b741cc6a573f929dbcc00678210bb5e85850f2a2367d72771014
+ARG NODE_IMAGE=node:24-trixie-slim
+
+FROM ${NODE_IMAGE} AS web-build
+
+WORKDIR /work
+COPY web/package.json web/package-lock.json ./
+COPY web/patches ./patches
+RUN npm ci --no-audit --no-fund
+
+COPY web/ ./
+ARG GIT_COMMIT_HASH=local
+RUN printf 'VITE_GIT_COMMIT_HASH=%s\n' "${GIT_COMMIT_HASH}" > .env \
+    && npm run build \
+    && mv dist/BASE_PATH/monacoeditorwork/* dist/assets/ \
+    && rm -rf dist/BASE_PATH
+
+FROM ${BASE_IMAGE}
+
+ARG FRIGATE_VERSION=0.19.0-fork
+
+WORKDIR /opt/frigate/
+RUN rm -rf /opt/frigate/frigate /opt/frigate/migrations /opt/frigate/web
+COPY --from=web-build /work/dist/ /opt/frigate/web/
+COPY migrations/ /opt/frigate/migrations/
+COPY frigate/ /opt/frigate/frigate/
+COPY docker/main/rootfs/usr/local/nginx/conf/nginx.conf /usr/local/nginx/conf/nginx.conf
+RUN sed -i 's/\r$//' /usr/local/nginx/conf/nginx.conf \
+    && printf 'VERSION = "%s"\n' "${FRIGATE_VERSION}" > /opt/frigate/frigate/version.py \
+    && python3 -m compileall -q -j0 /opt/frigate/frigate

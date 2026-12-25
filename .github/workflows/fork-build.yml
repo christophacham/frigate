@@ -1,0 +1,96 @@
+name: Fork Build and Check
+
+on:
+  pull_request:
+    branches: [dev]
+  push:
+    branches: [dev]
+  workflow_dispatch:
+
+concurrency:
+  group: fork-build-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build-and-check:
+    if: github.repository == 'christophacham/frigate'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Guard against upstream anti-AI gates returning on merge
+        run: |
+          if [ -e AI_POLICY.md ]; then
+            echo "ERROR: AI_POLICY.md must not be present in this fork."
+            exit 1
+          fi
+          if [ -e .github/workflows/pr_template_check.yml ]; then
+            echo "ERROR: .github/workflows/pr_template_check.yml must not be present in this fork."
+            exit 1
+          fi
+          if grep -q "blakeblackshear/frigate/discussions/new" AGENTS.md; then
+            echo "ERROR: Upstream discussion gate crept back into AGENTS.md."
+            exit 1
+          fi
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Compute image metadata
+        id: meta
+        run: |
+          SHORT_SHA="${GITHUB_SHA::7}"
+          BASE_VER="$(grep -E '^VERSION\s*=' Makefile | head -n1 | sed -E 's/^VERSION[[:space:]]*=[[:space:]]*//' | tr -d '\r' || echo '0.19.0')"
+          REPO_LOWER="$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
+          echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "frigate_version=${BASE_VER}-${SHORT_SHA}-fork" >> "$GITHUB_OUTPUT"
+          echo "image=ghcr.io/${REPO_LOWER}" >> "$GITHUB_OUTPUT"
+
+      - name: Build TensorRT overlay image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/fork/Dockerfile.overlay
+          load: true
+          tags: ${{ steps.meta.outputs.image }}:test-local
+          build-args: |
+            GIT_COMMIT_HASH=${{ steps.meta.outputs.short_sha }}
+            FRIGATE_VERSION=${{ steps.meta.outputs.frigate_version }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Verify nginx config, mypy, and backend unit tests inside image
+        run: |
+          docker run --rm --entrypoint "" "${{ steps.meta.outputs.image }}:test-local" sh -c '
+            set -e
+            cp -r /usr/local/nginx/conf /tmp/nginx_conf_test
+            mkdir -p /tmp/nginx/client_body /tmp/nginx/proxy /tmp/nginx/fastcgi /tmp/nginx/uwsgi /tmp/nginx/scgi
+            touch /tmp/nginx_conf_test/listen.conf /tmp/nginx_conf_test/base_path.conf
+            /usr/local/nginx/sbin/nginx -t -p /usr/local/nginx -c /tmp/nginx_conf_test/nginx.conf
+            cd /opt/frigate
+            python3 -u -m mypy --config-file frigate/mypy.ini frigate
+            python3 -u -m unittest frigate.test.http_api.test_http_media frigate.test.http_api.test_http_preview_frames frigate.test.test_recording_coverage
+          '
+
+      - name: Log in to GHCR
+        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push verified TensorRT image to GHCR
+        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+        run: |
+          IMAGE="${{ steps.meta.outputs.image }}"
+          SHORT_SHA="${{ steps.meta.outputs.short_sha }}"
+          docker tag "${IMAGE}:test-local" "${IMAGE}:dev-tensorrt"
+          docker tag "${IMAGE}:test-local" "${IMAGE}:sha-${SHORT_SHA}-tensorrt"
+          docker push "${IMAGE}:dev-tensorrt"
+          docker push "${IMAGE}:sha-${SHORT_SHA}-tensorrt"
