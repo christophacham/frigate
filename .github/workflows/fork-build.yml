@@ -83,7 +83,7 @@ jobs:
 
       - name: Verify nginx config, mypy, and backend unit tests inside image
         run: |
-          docker run --rm --entrypoint "" \
+          docker run --rm --shm-size=256m --entrypoint "" \
             -v "${{ github.workspace }}/docker/main/requirements-dev.txt:/tmp/requirements-dev.txt:ro" \
             "${{ steps.meta.outputs.image }}:test-local" sh -c '
             set -e

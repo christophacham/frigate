@@ -251,22 +251,31 @@ class TestProcessMemoryMeasurement(unittest.TestCase):
     def test_real_proc_distinguishes_shm_from_private_heap(self) -> None:
         from multiprocessing import shared_memory
 
-        baseline = get_process_memory_mb(os.getpid(), expected_shm_mb=64.0)
+        # Keep SHM allocation well within Docker's default 64 MB /dev/shm so
+        # filling the segment never triggers SIGBUS on tmpfs ENOSPC.
+        shm_mb = 16
+        heap_mb = 32
+
+        baseline = get_process_memory_mb(os.getpid(), expected_shm_mb=float(shm_mb))
         self.assertIsNotNone(baseline)
 
-        shm = shared_memory.SharedMemory(create=True, size=64 * 1024 * 1024)
+        shm = shared_memory.SharedMemory(create=True, size=shm_mb * 1024 * 1024)
         try:
-            shm.buf[:] = b"\x01" * (64 * 1024 * 1024)
-            after_shm = get_process_memory_mb(os.getpid(), expected_shm_mb=64.0)
+            shm.buf[:] = b"\x01" * (shm_mb * 1024 * 1024)
+            after_shm = get_process_memory_mb(
+                os.getpid(), expected_shm_mb=float(shm_mb)
+            )
             self.assertIsNotNone(after_shm)
-            # 64 MB of expected /dev/shm should not spike measured private memory.
-            self.assertLess(after_shm - baseline, 16.0)
+            # Expected /dev/shm should not spike measured private memory.
+            self.assertLess(after_shm - baseline, 8.0)
 
-            leaked = bytearray(b"\x02" * (48 * 1024 * 1024))
+            leaked = bytearray(b"\x02" * (heap_mb * 1024 * 1024))
             try:
-                after_heap = get_process_memory_mb(os.getpid(), expected_shm_mb=64.0)
+                after_heap = get_process_memory_mb(
+                    os.getpid(), expected_shm_mb=float(shm_mb)
+                )
                 self.assertIsNotNone(after_heap)
-                self.assertGreater(after_heap - after_shm, 32.0)
+                self.assertGreater(after_heap - after_shm, 20.0)
             finally:
                 del leaked
         finally:
