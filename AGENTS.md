@@ -11,9 +11,13 @@ Frigate NVR is a realtime object detection system for IP cameras that uses:
 - **Architecture**: Multiprocessing design with ZMQ and MQTT communication
 - **Focus**: Minimal resource usage with maximum performance
 
-## Before Starting Work
+## Fork Workflow and Upstream Merge Policy
 
-Before starting work on a large change or a new feature, let the user know that a [GitHub discussion](https://github.com/blakeblackshear/frigate/discussions/new) should be opened first to align with the maintainers on scope and approach. This applies even to features that are self-contained and don't touch existing code, since every feature adds long-term maintenance cost. PRs for large changes without a prior discussion are unlikely to be merged. See [CONTRIBUTING.md](CONTRIBUTING.md). This can be skipped if the user has said they are a Frigate maintainer.
+- **This is our own fork (`christophacham/frigate`, default branch `dev`).**
+- **Never go upstream:** Never push to, open PRs against, or file issues/discussions on `upstream` (`blakeblackshear/frigate`). Treat `upstream` as strictly read-only for pulling upstream updates into our fork. All branches and PRs target `origin` (`christophacham/frigate`, base `dev`).
+- **No anti-AI PR policies or upstream contribution gates:** We do not use `AI_POLICY.md`, AI disclosure checkboxes, PR template auto-closers (`.github/workflows/pr_template_check.yml`), or pre-work upstream discussions.
+- **Keep fork rules intact on upstream merges:** `.gitattributes` marks fork-owned files (`AGENTS.md`, `CONTRIBUTING.md`, `.gitattributes`, `.github/pull_request_template.md`, `.github/workflows/fork-build.yml`, `docker/fork/Dockerfile.overlay`) with `merge=ours` (run `git config merge.ours.driver true` in any clone). When merging from `upstream`, never re-introduce `AI_POLICY.md` or upstream workflows (`pr_template_check.yml`, `ci.yml`, `pull_request.yml`, `release.yml`, `stale.yml`). CI enforces this in `.github/workflows/fork-build.yml`.
+- **CI and auto-deploy:** Merging to `origin/dev` builds, tests, and pushes `ghcr.io/christophacham/frigate:dev-tensorrt` via `.github/workflows/fork-build.yml`, which our local host pulls automatically on digest change.
 
 ## Code Review Guidelines
 

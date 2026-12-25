@@ -1,0 +1,10 @@
+# Keep fork-owned policy, templates, and CI intact when merging from upstream.
+# Enable locally with: git config merge.ours.driver true
+AGENTS.md merge=ours
+CONTRIBUTING.md merge=ours
+.gitattributes merge=ours
+.github/pull_request_template.md merge=ours
+.github/ISSUE_TEMPLATE/** merge=ours
+.github/DISCUSSION_TEMPLATE/** merge=ours
+.github/workflows/fork-build.yml merge=ours
+docker/fork/Dockerfile.overlay merge=ours
