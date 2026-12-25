@@ -113,7 +113,8 @@ def reopen_std_streams() -> None:
     sys.stderr = os.fdopen(2, "w")
 
 
-os.register_at_fork(after_in_child=reopen_std_streams)
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=reopen_std_streams)
 
 
 # based on https://codereview.stackexchange.com/a/17959
@@ -297,43 +298,30 @@ def suppress_os_output(func: Callable) -> Callable:
     A decorator that suppresses all output (stdout and stderr)
     at the operating system file descriptor level for the decorated function.
     This is useful for silencing noisy C/C++ libraries.
-    Note: This is a Unix-specific solution using os.dup2 and os.pipe.
-    It temporarily redirects file descriptors 1 (stdout) and 2 (stderr)
-    to a non-read pipe, effectively discarding their output.
+    Redirects file descriptors 1 (stdout) and 2 (stderr) to os.devnull so
+    large writes never fill a pipe buffer and deadlock.
     """
 
     @wraps(func)
     def wrapper(*args: tuple, **kwargs: dict[str, Any]) -> Any:
-        # Save the original file descriptors for stdout (1) and stderr (2)
-        original_stdout_fd = os.dup(1)
-        original_stderr_fd = os.dup(2)
+        try:
+            original_stdout_fd = os.dup(1)
+            original_stderr_fd = os.dup(2)
+        except OSError:
+            return func(*args, **kwargs)
 
-        # Create dummy pipes. We only need the write ends to redirect to.
-        # The data written to these pipes will be discarded as nothing
-        # will read from the read ends.
-        devnull_read_fd, devnull_write_fd = os.pipe()
+        devnull_fd = os.open(os.devnull, os.O_WRONLY)
 
         try:
-            # Redirect stdout (FD 1) and stderr (FD 2) to the write end of our dummy pipe
-            os.dup2(devnull_write_fd, 1)  # Redirect stdout to devnull pipe
-            os.dup2(devnull_write_fd, 2)  # Redirect stderr to devnull pipe
-
-            # Execute the original function
+            os.dup2(devnull_fd, 1)
+            os.dup2(devnull_fd, 2)
             result = func(*args, **kwargs)
-
         finally:
-            # Restore original stdout and stderr file descriptors (1 and 2)
-            # This is crucial to ensure normal printing resumes after the decorated function.
             os.dup2(original_stdout_fd, 1)
             os.dup2(original_stderr_fd, 2)
-
-            # Close all duplicated and pipe file descriptors to prevent resource leaks.
-            # It's important to close the read end of the dummy pipe too,
-            # as nothing is explicitly reading from it.
             os.close(original_stdout_fd)
             os.close(original_stderr_fd)
-            os.close(devnull_read_fd)
-            os.close(devnull_write_fd)
+            os.close(devnull_fd)
 
         return result
 
@@ -357,7 +345,12 @@ def suppress_stderr_during(operation_name: str) -> Generator[None, None, None]:
     Args:
         operation_name: Name of the operation for debugging purposes
     """
-    original_stderr_fd = os.dup(2)
+    try:
+        original_stderr_fd = os.dup(2)
+    except OSError:
+        yield
+        return
+
     devnull = os.open(os.devnull, os.O_WRONLY)
     try:
         os.dup2(devnull, 2)

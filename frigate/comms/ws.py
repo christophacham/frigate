@@ -6,6 +6,7 @@ import logging
 import queue
 import socket
 import struct
+import sys
 import threading
 from collections.abc import Callable
 from typing import Any
@@ -505,9 +506,11 @@ class WebSocket(WebSocket_):  # type: ignore[misc]
         # ws4py writes close and pong frames on the shared manager thread, so a
         # stalled client must not block sendall forever. SO_SNDTIMEO leaves recv
         # (and idle clients) untouched, unlike settimeout().
-        self.sock.setsockopt(
-            socket.SOL_SOCKET, socket.SO_SNDTIMEO, struct.pack("ll", WS_SEND_TIMEOUT, 0)
-        )
+        if sys.platform == "win32":
+            sndtimeo = struct.pack("I", WS_SEND_TIMEOUT * 1000)
+        else:
+            sndtimeo = struct.pack("ll", WS_SEND_TIMEOUT, 0)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDTIMEO, sndtimeo)
 
         # every client gets its own writer so a client that stops reading only
         # blocks itself, never the thread that called publish()

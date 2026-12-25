@@ -322,6 +322,10 @@ def get_ort_providers(
     if force_cpu:
         return ["CPUExecutionProvider"], [{}]
 
+    from frigate.util.cuda import ensure_cuda_dlls
+
+    ensure_cuda_dlls()
+
     providers = []
     options = []
 

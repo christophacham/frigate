@@ -118,12 +118,15 @@ def capture_frames(
             )
             break
 
+        # Slice to frame_size so page-rounded Windows SharedMemory views match
+        frame_view = memoryview(frame_buffer)[:frame_size]
+
         # readinto fills the slot for the whole pipe wait, so readers must not
         # match it until the frame is complete
         frame_times[frame_index] = 0
 
         try:
-            if ffmpeg_process.stdout.readinto(frame_buffer) != frame_size:
+            if ffmpeg_process.stdout.readinto(frame_view) != frame_size:
                 raise EOFError("incomplete frame")
         except Exception:
             # shutdown has been initiated

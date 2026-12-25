@@ -3,7 +3,12 @@
 import functools
 import logging
 import os
-import pwd
+import sys
+
+if sys.platform != "win32":
+    import pwd
+else:
+    pwd = None  # type: ignore[assignment]
 
 logger = logging.getLogger(__name__)
 
@@ -20,6 +25,9 @@ def get_runtime_ids() -> tuple[int, int] | None:
     The result is cached for the process lifetime because the runtime user
     cannot change after boot.
     """
+    if pwd is None or not hasattr(os, "geteuid"):
+        return None
+
     if os.geteuid() != 0:
         return None
 
@@ -38,7 +46,7 @@ def chown_to_runtime(path: str) -> None:
     """Best-effort chown of path to the runtime user."""
     ids = get_runtime_ids()
 
-    if ids is None:
+    if ids is None or not hasattr(os, "chown"):
         return
 
     try:

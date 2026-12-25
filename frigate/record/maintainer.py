@@ -756,8 +756,8 @@ class RecordingMaintainer(threading.Thread):
         # retention decision below depends on complete stats for the segment
         if (
             datetime.datetime.fromtimestamp(
-                most_recently_processed_frame_time
-            ).astimezone(datetime.UTC)
+                most_recently_processed_frame_time, tz=datetime.UTC
+            )
             < end_time
         ):
             return None
@@ -876,8 +876,9 @@ class RecordingMaintainer(threading.Thread):
         # discard), so waiting longer just fills the cache.
         else:
             retain_cutoff = datetime.datetime.fromtimestamp(
-                most_recently_processed_frame_time - record_config.event_pre_capture
-            ).astimezone(datetime.UTC)
+                most_recently_processed_frame_time - record_config.event_pre_capture,
+                tz=datetime.UTC,
+            )
 
             if end_time < retain_cutoff:
                 self.drop_segment(cache_path)
@@ -1023,10 +1024,14 @@ class RecordingMaintainer(threading.Thread):
 
         os.makedirs(directory, exist_ok=True)
         # own every level makedirs creates so the host user can prune recordings
-        level = directory
-        while level != RECORD_DIR:
+        record_root = os.path.normpath(RECORD_DIR)
+        level = os.path.normpath(directory)
+        while level != record_root:
             chown_to_runtime(level)
-            level = os.path.dirname(level)
+            parent = os.path.dirname(level)
+            if parent == level:
+                break
+            level = parent
 
         # file will be in utc due to path_time being in utc
         file_name = f"{path_time.strftime('%M.%S.mp4')}"
@@ -1060,7 +1065,9 @@ class RecordingMaintainer(threading.Thread):
                 if p.returncode != 0:
                     logger.error(f"Unable to convert {cache_path} to {file_path}")
                     if p.stderr:
-                        logger.error((await p.stderr.read()).decode("ascii"))
+                        logger.error(
+                            (await p.stderr.read()).decode("utf-8", errors="replace")
+                        )
                     Path(file_path).unlink(missing_ok=True)
                     return None
                 else:

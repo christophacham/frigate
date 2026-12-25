@@ -10,10 +10,11 @@ from typing import Any
 import zmq
 
 from frigate.comms.base_communicator import Communicator
+from frigate.comms.zmq_endpoints import zmq_endpoint
 
 logger = logging.getLogger(__name__)
 
-SOCKET_REP_REQ = "ipc:///tmp/cache/comms"
+SOCKET_REP_REQ = zmq_endpoint("comms")
 
 
 class InterProcessCommunicator(Communicator):

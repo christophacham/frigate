@@ -2,6 +2,7 @@
 
 import logging
 import subprocess as sp
+import sys
 from collections.abc import Callable
 from typing import Any
 
@@ -117,8 +118,12 @@ def run_ffmpeg_with_progress(
         to the parent process to avoid buffer-full deadlocks.
     """
     full_cmd = inject_progress_flags(cmd)
+    creationflags = 0
     if use_low_priority:
-        full_cmd = ["nice", "-n", str(PROCESS_PRIORITY_LOW)] + full_cmd
+        if sys.platform == "win32":
+            creationflags = getattr(sp, "BELOW_NORMAL_PRIORITY_CLASS", 0)
+        else:
+            full_cmd = ["nice", "-n", str(PROCESS_PRIORITY_LOW)] + full_cmd
 
     def emit(percent: float) -> None:
         if on_progress is None:
@@ -130,14 +135,17 @@ def run_ffmpeg_with_progress(
 
     emit(0.0)
 
-    proc = sp.Popen(
-        full_cmd,
-        stdin=sp.PIPE if stdin_payload is not None else None,
-        stderr=sp.PIPE,
-        text=True,
-        encoding="ascii",
-        errors="replace",
-    )
+    popen_kwargs: dict[str, Any] = {
+        "stdin": sp.PIPE if stdin_payload is not None else None,
+        "stderr": sp.PIPE,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+    }
+    if creationflags:
+        popen_kwargs["creationflags"] = creationflags
+
+    proc = sp.Popen(full_cmd, **popen_kwargs)
     if process_started is not None:
         try:
             process_started(proc)
