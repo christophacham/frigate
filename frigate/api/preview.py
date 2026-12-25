@@ -2,13 +2,16 @@
 
 import bisect
 import logging
+import math
 import os
+import struct
 import threading
+from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 
-from fastapi import APIRouter, Depends, HTTPException
-from fastapi.responses import JSONResponse
+from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi.responses import JSONResponse, StreamingResponse
 
 from frigate.api.auth import (
     allow_any_authenticated,
@@ -165,17 +168,10 @@ def _get_preview_frame_listing(preview_dir: str) -> list[str]:
         return files
 
 
-@router.get(
-    "/preview/{camera_name}/start/{start_ts}/end/{end_ts}/frames",
-    response_model=PreviewFramesResponse,
-    dependencies=[Depends(require_camera_access)],
-    summary="Get cached preview frame filenames",
-    description="""Gets a list of cached preview frame filenames for a specific camera and time range.
-    Returns an array of filenames for preview frames that fall within the specified time period,
-    sorted in chronological order. These are individual frame images cached for quick preview display.""",
-)
-def get_preview_frames_from_cache(camera_name: str, start_ts: float, end_ts: float):
-    """Get list of cached preview frames"""
+def _select_preview_frames(
+    camera_name: str, start_ts: float, end_ts: float
+) -> tuple[str, list[str]]:
+    """Return (preview_dir, selected_filenames) for a camera and time range."""
     preview_dir = os.path.join(CACHE_DIR, "preview_frames")
     file_start = f"preview_{camera_name}-"
     start_file = f"{file_start}{start_ts}.{PREVIEW_FRAME_TYPE}"
@@ -190,8 +186,104 @@ def get_preview_frames_from_cache(camera_name: str, start_ts: float, end_ts: flo
     selected_previews = [
         file for file in files[left:right] if is_camera_preview_frame(file, camera_name)
     ]
+    return preview_dir, selected_previews
+
+
+_FRAME_PACK_MAGIC = b"FPK1"
+_FRAME_PACK_FLUSH_BYTES = 64 * 1024
+
+
+def _stream_frame_pack(preview_dir: str, filenames: list[str]) -> Iterator[bytes]:
+    """Stream raw cached WebP preview frames in a compact binary pack.
+
+    Format (little-endian):
+      - 4-byte magic: b"FPK1"
+      - uint32: planned frame count hint (reader consumes records until EOF)
+      - repeated records: float64 timestamp, uint32 byte_len, raw WebP bytes
+    """
+    ext_suffix = f".{PREVIEW_FRAME_TYPE}"
+    buf = bytearray()
+    buf.extend(_FRAME_PACK_MAGIC)
+    buf.extend(struct.pack("<I", len(filenames)))
+
+    for name in filenames:
+        if not name.endswith(ext_suffix):
+            continue
+        ts_str = name.rsplit("-", 1)[-1][: -len(ext_suffix)]
+        try:
+            frame_ts = float(ts_str)
+        except ValueError:
+            continue
+
+        file_path = os.path.join(preview_dir, name)
+        try:
+            with open(file_path, "rb") as f:
+                data = f.read()
+        except OSError:
+            continue
+
+        if not data:
+            continue
+
+        buf.extend(struct.pack("<dI", frame_ts, len(data)))
+        buf.extend(data)
+        if len(buf) >= _FRAME_PACK_FLUSH_BYTES:
+            yield bytes(buf)
+            buf.clear()
+
+    if buf:
+        yield bytes(buf)
+
+
+@router.get(
+    "/preview/{camera_name}/start/{start_ts}/end/{end_ts}/frames",
+    response_model=PreviewFramesResponse,
+    dependencies=[Depends(require_camera_access)],
+    summary="Get cached preview frame filenames",
+    description="""Gets a list of cached preview frame filenames for a specific camera and time range.
+    Returns an array of filenames for preview frames that fall within the specified time period,
+    sorted in chronological order. These are individual frame images cached for quick preview display.""",
+)
+def get_preview_frames_from_cache(camera_name: str, start_ts: float, end_ts: float):
+    """Get list of cached preview frames"""
+    _, selected_previews = _select_preview_frames(camera_name, start_ts, end_ts)
 
     return JSONResponse(
         content=selected_previews,
         status_code=200,
+    )
+
+
+@router.get(
+    "/preview/{camera_name}/start/{start_ts}/end/{end_ts}/frame_pack",
+    dependencies=[Depends(require_camera_access)],
+    summary="Stream packed cached preview WebP frames",
+    description="""Streams cached preview WebP frames for a camera and time range in a single
+    binary response (FPK1) so timeline scrubbing can decode frames locally without per-frame
+    HTTP roundtrips or any image re-encoding.""",
+)
+def get_preview_frame_pack(
+    camera_name: str,
+    start_ts: float,
+    end_ts: float,
+    max_frames: int = Query(
+        default=1800,
+        ge=1,
+        le=3600,
+        description="Maximum number of frames to include in the pack.",
+    ),
+):
+    """Stream a binary pack of cached WebP preview frames for zero-roundtrip scrubbing."""
+    preview_dir, selected = _select_preview_frames(camera_name, start_ts, end_ts)
+    if len(selected) > max_frames:
+        step = math.ceil(len(selected) / max_frames)
+        downsampled = selected[::step]
+        if downsampled[-1] != selected[-1]:
+            downsampled.append(selected[-1])
+        selected = downsampled
+
+    return StreamingResponse(
+        _stream_frame_pack(preview_dir, selected),
+        media_type="application/octet-stream",
+        headers={"Cache-Control": "private, no-store"},
     )

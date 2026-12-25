@@ -1,11 +1,33 @@
 # syntax=docker/dockerfile:1.6
 # Fast TensorRT overlay build for our Frigate fork.
-# Layers this repo's built web UI, Python backend, migrations, and nginx.conf
-# onto a pinned upstream -tensorrt runtime image so CI and local builds finish
-# in ~1 minute instead of recompiling FFmpeg, OpenCV, Nginx, and TensorRT.
+# Layers this repo's built web UI, Python backend, migrations, nginx.conf, and
+# GOP-burst-patched go2rtc onto a pinned upstream -tensorrt runtime image so CI
+# and local builds finish quickly without recompiling FFmpeg, OpenCV, Nginx, or
+# TensorRT.
 
 ARG BASE_IMAGE=ghcr.io/blakeblackshear/frigate@sha256:b9e4edc201c9b741cc6a573f929dbcc00678210bb5e85850f2a2367d72771014
 ARG NODE_IMAGE=node:24-trixie-slim
+ARG GO_IMAGE=golang:1.26-trixie
+
+FROM ${GO_IMAGE} AS go2rtc-build
+
+ARG TARGETARCH
+ARG GO2RTC_COMMIT=e220416fd477324be6d4e85491b1b2903a8bf4ee
+ARG GO2RTC_SHA256=6b9446b8e600b8da7567a5ac03f754f83b994d83b2bb57e042d6938cc2bebb8b
+
+WORKDIR /src
+COPY docker/fork/go2rtc-gop-burst.patch /tmp/go2rtc-gop-burst.patch
+RUN apt-get update && apt-get install -y --no-install-recommends patch ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && curl -fsSL "https://github.com/AlexxIT/go2rtc/archive/${GO2RTC_COMMIT}.tar.gz" -o /tmp/go2rtc.tar.gz \
+    && echo "${GO2RTC_SHA256}  /tmp/go2rtc.tar.gz" | sha256sum -c - \
+    && tar -xzf /tmp/go2rtc.tar.gz --strip-components=1 -C /src \
+    && rm -f /tmp/go2rtc.tar.gz \
+    && sed -i 's/\r$//' /tmp/go2rtc-gop-burst.patch \
+    && patch -p1 < /tmp/go2rtc-gop-burst.patch \
+    && go test ./pkg/core/... ./pkg/webrtc/... ./internal/streams/... \
+    && CGO_ENABLED=0 GOOS=linux GOARCH="${TARGETARCH:-amd64}" \
+       go build -trimpath -ldflags="-s -w" -o /out/go2rtc .
 
 FROM ${NODE_IMAGE} AS web-build
 
@@ -27,10 +49,12 @@ ARG FRIGATE_VERSION=0.19.0-fork
 
 WORKDIR /opt/frigate/
 RUN rm -rf /opt/frigate/frigate /opt/frigate/migrations /opt/frigate/web
+COPY --from=go2rtc-build /out/go2rtc /usr/local/go2rtc/bin/go2rtc
 COPY --from=web-build /work/dist/ /opt/frigate/web/
 COPY migrations/ /opt/frigate/migrations/
 COPY frigate/ /opt/frigate/frigate/
 COPY docker/main/rootfs/usr/local/nginx/conf/ /usr/local/nginx/conf/
-RUN sed -i 's/\r$//' /usr/local/nginx/conf/*.conf \
+RUN chmod 755 /usr/local/go2rtc/bin/go2rtc \
+    && sed -i 's/\r$//' /usr/local/nginx/conf/*.conf \
     && printf 'VERSION = "%s"\n' "${FRIGATE_VERSION}" > /opt/frigate/frigate/version.py \
     && python3 -m compileall -q -j0 /opt/frigate/frigate

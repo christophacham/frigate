@@ -671,23 +671,36 @@ function PreviewFramesPlayer({
     );
   }, [previewFrames]);
 
-  // Pre-warm a strided overview of the current hour's preview frames in
-  // parallel over HTTP/2 so initial scrub drags hit pre-decoded memory frames.
+  // Stream the current hour's raw WebP frames in a single binary pack into RAM
+  // so long random scrub jumps decode locally (~1-2ms) without per-frame HTTP
+  // roundtrips. Falls back to strided overview HTTP prefetch if pack fails.
   useEffect(() => {
     if (!frameTimes || frameTimes.length === 0) {
       return;
     }
 
-    previewFrameImageCache.prefetchOverview(
-      frameTimes,
-      (ts) =>
-        `${baseUrl}api/preview/preview_${camera}-${ts}.webp/thumbnail.webp`,
-    );
+    const urlForFrame = (ts: number) =>
+      `${baseUrl}api/preview/preview_${camera}-${ts}.webp/thumbnail.webp`;
+    const packUrl = `${baseUrl}api/preview/${camera}/start/${frameTimes[0]}/end/${frameTimes[frameTimes.length - 1]}/frame_pack`;
+
+    void previewFrameImageCache
+      .loadPack(packUrl, urlForFrame)
+      .then((ok) => {
+        if (!ok) {
+          previewFrameImageCache.prefetchOverview(frameTimes, urlForFrame);
+        }
+      });
   }, [camera, frameTimes]);
 
   // controlling frames
 
   const imgRef = useRef<HTMLImageElement | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [firstLoad, setFirstLoad] = useState(true);
+  const handleFrameReady = useCallback(() => {
+    setFirstLoad(false);
+  }, []);
+
   const controller = useMemo(() => {
     if (!frameTimes || !imgRef.current) {
       return undefined;
@@ -696,15 +709,15 @@ function PreviewFramesPlayer({
     return new PreviewFramesController(
       camera,
       imgRef,
+      canvasRef,
       frameTimes,
       setCurrentHourFrame,
+      handleFrameReady,
     );
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [imgRef, frameTimes, imgRef.current]);
 
   // initial state
-
-  const [firstLoad, setFirstLoad] = useState(true);
 
   useEffect(() => {
     if (previewFrames != undefined && previewFrames.length == 0) {
@@ -768,6 +781,10 @@ function PreviewFramesPlayer({
         onLoad={onImageLoaded}
         onError={onImageError}
       />
+      <canvas
+        ref={canvasRef}
+        className="pointer-events-none absolute size-full rounded-lg bg-black object-contain opacity-0 md:rounded-2xl"
+      />
       {previewFrames?.length === 0 && (
         <div className="-y-translate-1/2 align-center absolute inset-x-0 top-1/2 rounded-lg bg-background_alt text-center text-primary dark:bg-black md:rounded-2xl">
           {t("noPreviewFoundFor", { cameraName: cameraName })}
@@ -782,26 +799,60 @@ function PreviewFramesPlayer({
 
 class PreviewFramesController extends PreviewController {
   imgController: MutableRefObject<HTMLImageElement | null>;
+  canvasController: MutableRefObject<HTMLCanvasElement | null>;
   frameTimes: number[];
   seeking: boolean = false;
   private latestTargetUrl: string | undefined = undefined;
   private timeToSeek: number | undefined = undefined;
   private setCurrentFrame: (src: string) => void;
+  private onFrameReady: () => void;
 
   constructor(
     camera: string,
     imgController: MutableRefObject<HTMLImageElement | null>,
+    canvasController: MutableRefObject<HTMLCanvasElement | null>,
     frameTimes: number[],
     setCurrentFrame: (src: string) => void,
+    onFrameReady: () => void,
   ) {
     super(camera);
     this.imgController = imgController;
+    this.canvasController = canvasController;
     this.frameTimes = frameTimes;
     this.setCurrentFrame = setCurrentFrame;
+    this.onFrameReady = onFrameReady;
   }
 
   private urlForFrame = (frameTs: number): string =>
     `${baseUrl}api/preview/preview_${this.camera}-${frameTs}.webp/thumbnail.webp`;
+
+  private paintBitmap(bitmap: ImageBitmap): boolean {
+    const canvas = this.canvasController.current;
+    if (!canvas) {
+      return false;
+    }
+    if (canvas.width !== bitmap.width || canvas.height !== bitmap.height) {
+      canvas.width = bitmap.width;
+      canvas.height = bitmap.height;
+    }
+    const ctx = canvas.getContext("2d");
+    if (!ctx) {
+      return false;
+    }
+    ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+    if (canvas.style.opacity !== "1") {
+      canvas.style.opacity = "1";
+    }
+    this.onFrameReady();
+    return true;
+  }
+
+  private hideCanvas(): void {
+    const canvas = this.canvasController.current;
+    if (canvas && canvas.style.opacity !== "0") {
+      canvas.style.opacity = "0";
+    }
+  }
 
   override scrubToTimestamp(time: number): boolean {
     const imgEl = this.imgController.current;
@@ -818,7 +869,50 @@ class PreviewFramesController extends PreviewController {
     const targetUrl = this.urlForFrame(frameTs);
     this.latestTargetUrl = targetUrl;
 
-    // Prefetch surrounding +/- 6 frames in parallel for zero-latency scrubbing
+    // Fast path 1: already-decoded ImageBitmap from frame pack (<0.2ms)
+    const cachedBitmap = previewFrameImageCache.getBitmap(targetUrl);
+    if (cachedBitmap && this.paintBitmap(cachedBitmap)) {
+      previewFrameImageCache.prefetchBitmapWindow(
+        this.frameTimes,
+        idx,
+        this.urlForFrame,
+      );
+      this.seeking = false;
+      this.timeToSeek = undefined;
+      return true;
+    }
+
+    // Fast path 2: raw WebP bytes already in RAM from frame pack (~1-2ms local
+    // off-thread decode, zero HTTP roundtrip)
+    if (previewFrameImageCache.hasBlob(targetUrl)) {
+      const nearestBitmap = previewFrameImageCache.findNearestBitmap(
+        this.frameTimes,
+        idx,
+        this.urlForFrame,
+      );
+      if (nearestBitmap) {
+        this.paintBitmap(nearestBitmap);
+      }
+
+      previewFrameImageCache.prefetchBitmapWindow(
+        this.frameTimes,
+        idx,
+        this.urlForFrame,
+      );
+
+      this.seeking = true;
+      void previewFrameImageCache.decodeBitmap(targetUrl).then((bitmap) => {
+        if (!bitmap || this.latestTargetUrl !== targetUrl) {
+          return;
+        }
+        this.paintBitmap(bitmap);
+        this.seeking = false;
+      });
+      return true;
+    }
+
+    // Fallback path: pack not yet loaded or unavailable; prefetch surrounding
+    // +/- 6 frames and use individual thumbnail.webp requests.
     previewFrameImageCache.prefetchWindow(
       this.frameTimes,
       idx,
@@ -827,6 +921,7 @@ class PreviewFramesController extends PreviewController {
 
     const cached = previewFrameImageCache.get(targetUrl);
     if (cached) {
+      this.hideCanvas();
       if (imgEl.src !== targetUrl) {
         imgEl.src = targetUrl;
       }
@@ -843,6 +938,7 @@ class PreviewFramesController extends PreviewController {
       this.urlForFrame,
     );
     if (nearest && imgEl.src !== nearest.url) {
+      this.hideCanvas();
       imgEl.src = nearest.url;
     }
 
@@ -855,6 +951,7 @@ class PreviewFramesController extends PreviewController {
       ) {
         return;
       }
+      this.hideCanvas();
       if (this.imgController.current.src !== targetUrl) {
         this.imgController.current.src = targetUrl;
       }

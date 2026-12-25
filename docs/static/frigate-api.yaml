@@ -3499,6 +3499,66 @@ paths:
       security:
         - frigateUserAuth: []
       x-required-role: camera
+  /preview/{camera_name}/start/{start_ts}/end/{end_ts}/frame_pack:
+    get:
+      tags:
+        - Preview
+      summary: Stream packed cached preview WebP frames
+      description: |-
+        **Access:** Authenticated user with access to the referenced camera.
+
+        Streams cached preview WebP frames for a camera and time range in a single
+            binary response (FPK1) so timeline scrubbing can decode frames locally without per-frame
+            HTTP roundtrips or any image re-encoding.
+      operationId: 
+        get_preview_frame_pack_preview__camera_name__start__start_ts__end__end_ts__frame_pack_get
+      parameters:
+        - name: camera_name
+          in: path
+          required: true
+          schema:
+            anyOf:
+              - type: string
+              - type: 'null'
+            title: Camera Name
+        - name: start_ts
+          in: path
+          required: true
+          schema:
+            type: number
+            title: Start Ts
+        - name: end_ts
+          in: path
+          required: true
+          schema:
+            type: number
+            title: End Ts
+        - name: max_frames
+          in: query
+          required: false
+          schema:
+            type: integer
+            maximum: 3600
+            minimum: 1
+            description: Maximum number of frames to include in the pack.
+            default: 1800
+            title: Max Frames
+          description: Maximum number of frames to include in the pack.
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema: {}
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+      security:
+        - frigateUserAuth: []
+      x-required-role: camera
   /notifications/pubkey:
     get:
       tags:

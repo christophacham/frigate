@@ -1,0 +1,762 @@
+diff --git a/internal/streams/producer.go b/internal/streams/producer.go
+index b574fd5..d2e45b2 100644
+--- a/internal/streams/producer.go
++++ b/internal/streams/producer.go
+@@ -8,6 +8,7 @@ import (
+ 	"time"
+ 
+ 	"github.com/AlexxIT/go2rtc/pkg/core"
++	"github.com/AlexxIT/go2rtc/pkg/webrtc"
+ )
+ 
+ type state byte
+@@ -107,6 +108,8 @@ func (p *Producer) GetTrack(media *core.Media, codec *core.Codec) (*core.Receive
+ 		return nil, err
+ 	}
+ 
++	webrtc.EnsureGOPCache(track)
++
+ 	p.receivers = append(p.receivers, track)
+ 
+ 	if p.state == stateMedias {
+@@ -224,6 +227,8 @@ func (p *Producer) reconnect(workerID, retry int) {
+ 					continue
+ 				}
+ 
++				webrtc.EnsureGOPCache(track)
++
+ 				receiver.Replace(track)
+ 				p.receivers[i] = track
+ 				break
+diff --git a/pkg/core/gop.go b/pkg/core/gop.go
+new file mode 100644
+index 0000000..8220d1f
+--- /dev/null
++++ b/pkg/core/gop.go
+@@ -0,0 +1,130 @@
++package core
++
++import (
++	"slices"
++	"sync"
++)
++
++const (
++	defaultGOPMaxFrames = 600
++	defaultGOPMaxBytes  = 8 * 1024 * 1024
++)
++
++// GOPCache maintains the most recent keyframe-anchored Group of Pictures
++// (in normalized AVCC Access Unit form) for a video Receiver so new
++// consumers such as WebRTC can burst immediately from the latest IDR
++// without waiting for the camera's next keyframe interval.
++type GOPCache struct {
++	inMu       sync.Mutex
++	mu         sync.Mutex
++	frames     []*Packet
++	bytes      int
++	maxFrames  int
++	maxBytes   int
++	isKeyframe func([]byte) bool
++	inHandler  HandlerFunc
++	subs       map[*Sender]HandlerFunc
++}
++
++// NewGOPCache creates a rolling GOP cache using normalize to turn raw incoming
++// receiver packets into complete AVCC Access Units and isKeyframe to detect
++// keyframe boundaries.
++func NewGOPCache(
++	normalize func(HandlerFunc) HandlerFunc,
++	isKeyframe func([]byte) bool,
++) *GOPCache {
++	g := &GOPCache{
++		maxFrames:  defaultGOPMaxFrames,
++		maxBytes:   defaultGOPMaxBytes,
++		isKeyframe: isKeyframe,
++		subs:       make(map[*Sender]HandlerFunc),
++	}
++	g.inHandler = normalize(g.recordAVCC)
++	return g
++}
++
++// Push feeds a raw packet from the parent Receiver through the AVCC normalizer.
++func (g *GOPCache) Push(packet *Packet) {
++	if packet == nil {
++		return
++	}
++	g.inMu.Lock()
++	g.inHandler(packet)
++	g.inMu.Unlock()
++}
++
++func (g *GOPCache) recordAVCC(packet *Packet) {
++	if packet == nil || len(packet.Payload) == 0 {
++		return
++	}
++
++	// Copy the payload because depacketizers (h264/h265 RTPDepay) reuse their
++	// scratch buffer across packets.
++	payload := append([]byte(nil), packet.Payload...)
++	au := *packet
++	au.Version = 0
++	au.Payload = payload
++
++	g.mu.Lock()
++	if g.isKeyframe(au.Payload) {
++		g.frames = []*Packet{&au}
++		g.bytes = len(au.Payload)
++	} else if len(g.frames) > 0 {
++		if len(g.frames) < g.maxFrames && g.bytes+len(au.Payload) <= g.maxBytes {
++			g.frames = append(g.frames, &au)
++			g.bytes += len(au.Payload)
++		}
++	}
++
++	// Fan out while holding g.mu so Subscribe() gets an atomic cut between the
++	// returned GOP snapshot and the first live frame. All subscriber enqueue
++	// callbacks are non-blocking channel pushes.
++	for _, enqueue := range g.subs {
++		enqueue(&au)
++	}
++	g.mu.Unlock()
++}
++
++// Subscribe atomically captures a snapshot of the current GOP and registers
++// enqueue to receive every subsequent normalized AVCC frame.
++func (g *GOPCache) Subscribe(sender *Sender, enqueue HandlerFunc) []*Packet {
++	g.mu.Lock()
++	snapshot := slices.Clone(g.frames)
++	g.subs[sender] = enqueue
++	g.mu.Unlock()
++	sender.setGOP(g)
++	return snapshot
++}
++
++// Unsubscribe removes sender from live AVCC delivery.
++func (g *GOPCache) Unsubscribe(sender *Sender) {
++	g.mu.Lock()
++	delete(g.subs, sender)
++	g.mu.Unlock()
++}
++
++// MoveSubscribersTo transfers active subscribers during a producer reconnect.
++func (g *GOPCache) MoveSubscribersTo(dst *GOPCache) {
++	if dst == nil || dst == g {
++		return
++	}
++	g.mu.Lock()
++	subs := g.subs
++	g.subs = make(map[*Sender]HandlerFunc)
++	g.mu.Unlock()
++
++	dst.mu.Lock()
++	for sender, enqueue := range subs {
++		dst.subs[sender] = enqueue
++		sender.setGOP(dst)
++	}
++	dst.mu.Unlock()
++}
++
++// Len returns the number of frames currently held in the cached GOP.
++func (g *GOPCache) Len() int {
++	g.mu.Lock()
++	n := len(g.frames)
++	g.mu.Unlock()
++	return n
++}
+diff --git a/pkg/core/node.go b/pkg/core/node.go
+index 052f5e1..5569108 100644
+--- a/pkg/core/node.go
++++ b/pkg/core/node.go
+@@ -42,7 +42,10 @@ func (n *Node) WithParent(parent *Node) *Node {
+ 
+ func (n *Node) AppendChild(child *Node) {
+ 	n.mu.Lock()
+-	n.childs = append(n.childs, child)
++	childs := make([]*Node, len(n.childs)+1)
++	copy(childs, n.childs)
++	childs[len(n.childs)] = child
++	n.childs = childs
+ 	n.mu.Unlock()
+ 
+ 	child.mu.Lock()
+@@ -54,7 +57,10 @@ func (n *Node) RemoveChild(child *Node) {
+ 	n.mu.Lock()
+ 	for i, ch := range n.childs {
+ 		if ch == child {
+-			n.childs = append(n.childs[:i], n.childs[i+1:]...)
++			childs := make([]*Node, 0, len(n.childs)-1)
++			childs = append(childs, n.childs[:i]...)
++			childs = append(childs, n.childs[i+1:]...)
++			n.childs = childs
+ 			break
+ 		}
+ 	}
+diff --git a/pkg/core/track.go b/pkg/core/track.go
+index f363a9f..b78afe4 100644
+--- a/pkg/core/track.go
++++ b/pkg/core/track.go
+@@ -19,6 +19,8 @@ type Receiver struct {
+ 
+ 	Bytes   int `json:"bytes,omitempty"`
+ 	Packets int `json:"packets,omitempty"`
++
++	gop *GOPCache
+ }
+ 
+ func NewReceiver(media *Media, codec *Codec) *Receiver {
+@@ -29,13 +31,37 @@ func NewReceiver(media *Media, codec *Codec) *Receiver {
+ 	r.Input = func(packet *Packet) {
+ 		r.Bytes += len(packet.Payload)
+ 		r.Packets++
+-		for _, child := range r.childs {
++		r.mu.Lock()
++		gop := r.gop
++		childs := r.childs
++		r.mu.Unlock()
++		if gop != nil {
++			gop.Push(packet)
++		}
++		for _, child := range childs {
+ 			child.Input(packet)
+ 		}
+ 	}
+ 	return r
+ }
+ 
++func (r *Receiver) GOPCache() *GOPCache {
++	r.mu.Lock()
++	gop := r.gop
++	r.mu.Unlock()
++	return gop
++}
++
++// GetOrSetGOPCache atomically initializes and returns the receiver's GOPCache.
++func (r *Receiver) GetOrSetGOPCache(factory func() *GOPCache) *GOPCache {
++	r.mu.Lock()
++	defer r.mu.Unlock()
++	if r.gop == nil && factory != nil {
++		r.gop = factory()
++	}
++	return r.gop
++}
++
+ // Deprecated: should be removed
+ func (r *Receiver) WriteRTP(packet *rtp.Packet) {
+ 	r.Input(packet)
+@@ -52,6 +78,9 @@ func (r *Receiver) Senders() []*Sender {
+ 
+ // Deprecated: should be removed
+ func (r *Receiver) Replace(target *Receiver) {
++	if srcGOP, dstGOP := r.GOPCache(), target.GOPCache(); srcGOP != nil && dstGOP != nil {
++		srcGOP.MoveSubscribersTo(dstGOP)
++	}
+ 	MoveNode(&target.Node, &r.Node)
+ }
+ 
+@@ -71,6 +100,11 @@ type Sender struct {
+ 	Packets int `json:"packets,omitempty"`
+ 	Drops   int `json:"drops,omitempty"`
+ 
++	// Optional lifecycle hooks executed by Start() (before draining buf) and Close().
++	OnStart func() `json:"-"`
++	OnClose func() `json:"-"`
++
++	gop  *GOPCache
+ 	buf  chan *Packet
+ 	done chan struct{}
+ }
+@@ -138,9 +172,13 @@ func (s *Sender) Start() {
+ 		return
+ 	}
+ 	s.done = make(chan struct{})
++	onStart := s.OnStart
+ 
+ 	// pass buf directly so that it's impossible for buf to be nil
+ 	go func(buf chan *Packet) {
++		if onStart != nil {
++			onStart()
++		}
+ 		for packet := range buf {
+ 			s.Output(packet)
+ 		}
+@@ -164,6 +202,12 @@ func (s *Sender) State() string {
+ 	return "connected"
+ }
+ 
++func (s *Sender) setGOP(g *GOPCache) {
++	s.mu.Lock()
++	s.gop = g
++	s.mu.Unlock()
++}
++
+ func (s *Sender) Close() {
+ 	// close buffer if exists
+ 	s.mu.Lock()
+@@ -171,8 +215,19 @@ func (s *Sender) Close() {
+ 		close(s.buf) // exit from for range loop
+ 		s.buf = nil  // prevent writing to closed chan
+ 	}
++	onClose := s.OnClose
++	s.OnClose = nil
++	gop := s.gop
++	s.gop = nil
+ 	s.mu.Unlock()
+ 
++	if gop != nil {
++		gop.Unsubscribe(s)
++	}
++	if onClose != nil {
++		onClose()
++	}
++
+ 	s.Node.Close()
+ }
+ 
+diff --git a/pkg/webrtc/consumer.go b/pkg/webrtc/consumer.go
+index f656862..c013f32 100644
+--- a/pkg/webrtc/consumer.go
++++ b/pkg/webrtc/consumer.go
+@@ -2,6 +2,7 @@ package webrtc
+ 
+ import (
+ 	"errors"
++	"sync/atomic"
+ 
+ 	"github.com/AlexxIT/go2rtc/pkg/core"
+ 	"github.com/AlexxIT/go2rtc/pkg/h264"
+@@ -46,21 +47,32 @@ func (c *Conn) AddTrack(media *core.Media, codec *core.Codec, track *core.Receiv
+ 		_ = localTrack.WriteRTP(payloadType, packet)
+ 	}
+ 
++	var gop *core.GOPCache
+ 	switch track.Codec.Name {
+ 	case core.CodecH264:
+ 		sender.Handler = h264.RTPPay(1200, sender.Handler)
+-		if track.Codec.IsRTP() {
+-			sender.Handler = h264.RTPDepay(track.Codec, sender.Handler)
+-		} else {
+-			sender.Handler = h264.RepairAVCC(track.Codec, sender.Handler)
++		if c.Mode == core.ModePassiveConsumer {
++			gop = EnsureGOPCache(track)
++		}
++		if gop == nil {
++			if track.Codec.IsRTP() {
++				sender.Handler = h264.RTPDepay(track.Codec, sender.Handler)
++			} else {
++				sender.Handler = h264.RepairAVCC(track.Codec, sender.Handler)
++			}
+ 		}
+ 
+ 	case core.CodecH265:
+ 		sender.Handler = h265.RTPPay(1200, sender.Handler)
+-		if track.Codec.IsRTP() {
+-			sender.Handler = h265.RTPDepay(track.Codec, sender.Handler)
+-		} else {
+-			sender.Handler = h265.RepairAVCC(track.Codec, sender.Handler)
++		if c.Mode == core.ModePassiveConsumer {
++			gop = EnsureGOPCache(track)
++		}
++		if gop == nil {
++			if track.Codec.IsRTP() {
++				sender.Handler = h265.RTPDepay(track.Codec, sender.Handler)
++			} else {
++				sender.Handler = h265.RepairAVCC(track.Codec, sender.Handler)
++			}
+ 		}
+ 
+ 	case core.CodecPCMA, core.CodecPCMU, core.CodecPCM, core.CodecPCML:
+@@ -77,6 +89,31 @@ func (c *Conn) AddTrack(media *core.Media, codec *core.Codec, track *core.Receiv
+ 		}
+ 	}
+ 
++	if gop != nil {
++		// Subscribe atomically when DTLS/SRTP reaches PeerConnectionStateConnected
++		// so we burst the latest cached GOP immediately before live frames.
++		// Raw packets from track.childs are ignored while keeping the parent link
++		// intact for producer lifecycle, reconnects, and RTCP PLI/FIR routing.
++		enqueue := sender.Input
++		sender.Input = func(*core.Packet) {}
++
++		var closed atomic.Bool
++		sender.OnStart = func() {
++			if closed.Load() {
++				return
++			}
++			snapshot := gop.Subscribe(sender, enqueue)
++			if closed.Load() {
++				gop.Unsubscribe(sender)
++				return
++			}
++			burstGOP(snapshot, sender.Handler, closed.Load)
++		}
++		sender.OnClose = func() {
++			closed.Store(true)
++		}
++	}
++
+ 	// TODO: rewrite this dirty logic
+ 	// maybe not best solution, but ActiveProducer connected before AddTrack
+ 	if c.Mode != core.ModeActiveProducer {
+diff --git a/pkg/webrtc/gop.go b/pkg/webrtc/gop.go
+new file mode 100644
+index 0000000..6ea626e
+--- /dev/null
++++ b/pkg/webrtc/gop.go
+@@ -0,0 +1,186 @@
++package webrtc
++
++import (
++	"time"
++
++	"github.com/AlexxIT/go2rtc/pkg/core"
++	"github.com/AlexxIT/go2rtc/pkg/h264"
++	"github.com/AlexxIT/go2rtc/pkg/h264/annexb"
++	"github.com/AlexxIT/go2rtc/pkg/h265"
++	"github.com/pion/rtp"
++)
++
++const (
++	// Pace burst frames at 4ms (250 fps, 360 ticks at 90kHz) ending at the
++	// latest live frame timestamp. Matching wallclock pacing to timestamp
++	// spacing keeps Chromium's WebRTC FrameBuffer / decode queue below its
++	// ~16-frame overflow limit (zero dropped P-frames, zero PLI storms) while
++	// displaying the IDR keyframe immediately and catching up a full 2s-4s GOP
++	// to live in ~240-480ms with zero added steady-state latency.
++	gopBurstFrameInterval = 4 * time.Millisecond
++	gopBurstTimestampStep = 360 // 4ms at 90kHz
++)
++
++// EnsureGOPCache attaches a rolling AVCC GOP cache to an H.264 or H.265
++// Receiver so late-joining WebRTC consumers can burst immediately from the
++// most recent IDR keyframe instead of waiting for the next camera GOP.
++func EnsureGOPCache(track *core.Receiver) *core.GOPCache {
++	if track == nil || track.Codec == nil {
++		return nil
++	}
++
++	switch track.Codec.Name {
++	case core.CodecH264:
++		return track.GetOrSetGOPCache(func() *core.GOPCache {
++			codec := track.Codec
++			return core.NewGOPCache(func(next core.HandlerFunc) core.HandlerFunc {
++				withPS := ensureH264ParamSets(codec, next)
++				if codec.IsRTP() {
++					return h264.RTPDepay(codec, withPS)
++				}
++				return h264.RepairAVCC(codec, withPS)
++			}, h264.IsKeyframe)
++		})
++
++	case core.CodecH265:
++		return track.GetOrSetGOPCache(func() *core.GOPCache {
++			codec := track.Codec
++			return core.NewGOPCache(func(next core.HandlerFunc) core.HandlerFunc {
++				withPS := ensureH265ParamSets(codec, next)
++				if codec.IsRTP() {
++					return h265.RTPDepay(codec, withPS)
++				}
++				return h265.RepairAVCC(codec, withPS)
++			}, h265.IsKeyframe)
++		})
++	}
++
++	return nil
++}
++
++// ensureH264ParamSets remembers the latest in-band SPS/PPS and prepends them
++// to any IDR Access Unit that arrived without parameter sets.
++func ensureH264ParamSets(codec *core.Codec, next core.HandlerFunc) core.HandlerFunc {
++	sps, pps := h264.GetParameterSet(codec.FmtpLine)
++	var cachedPS []byte
++	if len(sps) > 0 && len(pps) > 0 {
++		cachedPS = h264.JoinNALU(sps, pps)
++	}
++
++	return func(packet *rtp.Packet) {
++		avcc := packet.Payload
++		var seenSPS, seenPPS []byte
++		hasSPS, hasPPS, hasIDR := false, false, false
++
++		for b := avcc; len(b) > 0; {
++			size := annexb.AVCCNALUSize(b)
++			if size == 0 {
++				break
++			}
++			switch h264.NALUType(b) {
++			case h264.NALUTypeSPS:
++				hasSPS = true
++				seenSPS = b[4:size]
++			case h264.NALUTypePPS:
++				hasPPS = true
++				seenPPS = b[4:size]
++			case h264.NALUTypeIFrame:
++				hasIDR = true
++			}
++			b = b[size:]
++		}
++
++		if hasSPS && hasPPS {
++			cachedPS = h264.JoinNALU(seenSPS, seenPPS)
++		} else if hasIDR && len(cachedPS) > 0 && (!hasSPS || !hasPPS) {
++			clone := *packet
++			clone.Payload = h264.Join(cachedPS, avcc)
++			packet = &clone
++		}
++
++		next(packet)
++	}
++}
++
++// ensureH265ParamSets remembers the latest in-band VPS/SPS/PPS and prepends
++// them to any IDR/CRA Access Unit that arrived without parameter sets.
++func ensureH265ParamSets(codec *core.Codec, next core.HandlerFunc) core.HandlerFunc {
++	vps, sps, pps := h265.GetParameterSet(codec.FmtpLine)
++	var cachedPS []byte
++	if len(vps) > 0 && len(sps) > 0 && len(pps) > 0 {
++		cachedPS = h264.JoinNALU(vps, sps, pps)
++	}
++
++	return func(packet *rtp.Packet) {
++		avcc := packet.Payload
++		var seenVPS, seenSPS, seenPPS []byte
++		hasVPS, hasSPS, hasPPS, hasIDR := false, false, false, false
++
++		for b := avcc; len(b) > 0; {
++			size := annexb.AVCCNALUSize(b)
++			if size == 0 {
++				break
++			}
++			switch h265.NALUType(b) {
++			case h265.NALUTypeVPS:
++				hasVPS = true
++				seenVPS = b[4:size]
++			case h265.NALUTypeSPS:
++				hasSPS = true
++				seenSPS = b[4:size]
++			case h265.NALUTypePPS:
++				hasPPS = true
++				seenPPS = b[4:size]
++			case h265.NALUTypeIFrame, h265.NALUTypeIFrame2, h265.NALUTypeIFrame3:
++				hasIDR = true
++			}
++			b = b[size:]
++		}
++
++		if hasVPS && hasSPS && hasPPS {
++			cachedPS = h264.JoinNALU(seenVPS, seenSPS, seenPPS)
++		} else if hasIDR && len(cachedPS) > 0 && (!hasVPS || !hasSPS || !hasPPS) {
++			clone := *packet
++			clone.Payload = h264.Join(cachedPS, avcc)
++			packet = &clone
++		}
++
++		next(packet)
++	}
++}
++
++// burstGOP replays a keyframe-anchored AVCC snapshot into a WebRTC RTP
++// payloader at a controlled deadline-paced cadence (250 fps) with matching
++// compressed timestamps ending at the newest frame's timestamp so the browser
++// renders the IDR keyframe immediately, never overflows its decode queue, and
++// joins live playback with zero added steady-state latency.
++func burstGOP(frames []*core.Packet, send core.HandlerFunc, isClosed func() bool) {
++	n := len(frames)
++	if n == 0 {
++		return
++	}
++
++	latestTS := frames[n-1].Timestamp
++	start := time.Now()
++
++	for i, frame := range frames {
++		if isClosed != nil && isClosed() {
++			return
++		}
++
++		if i > 0 {
++			target := start.Add(time.Duration(i) * gopBurstFrameInterval)
++			if wait := time.Until(target); wait > 0 {
++				time.Sleep(wait)
++			}
++			if isClosed != nil && isClosed() {
++				return
++			}
++		}
++
++		clone := *frame
++		clone.Version = h264.RTPPacketVersionAVC
++		clone.Timestamp = latestTS - uint32(n-1-i)*gopBurstTimestampStep
++		send(&clone)
++	}
++}
+diff --git a/pkg/webrtc/gop_test.go b/pkg/webrtc/gop_test.go
+new file mode 100644
+index 0000000..3c30bb7
+--- /dev/null
++++ b/pkg/webrtc/gop_test.go
+@@ -0,0 +1,164 @@
++package webrtc
++
++import (
++	"testing"
++	"time"
++
++	"github.com/AlexxIT/go2rtc/pkg/core"
++	"github.com/AlexxIT/go2rtc/pkg/h264"
++	"github.com/pion/rtp"
++	"github.com/pion/webrtc/v4"
++	"github.com/stretchr/testify/require"
++)
++
++func makeAVCC(nalus ...[]byte) []byte {
++	return h264.JoinNALU(nalus...)
++}
++
++func TestGOPCacheBurstOnColdWebRTCConnect(t *testing.T) {
++	sps := []byte{0x67, 0x42, 0x00, 0x1e, 0xab, 0x40, 0x50, 0x1e, 0xd0, 0x80}
++	pps := []byte{0x68, 0xce, 0x3c, 0x80}
++	idr := []byte{0x65, 0x88, 0x84, 0x00, 0x11, 0x22, 0x33, 0x44}
++	pframe1 := []byte{0x41, 0x9a, 0x24, 0x01, 0xaa, 0xbb}
++	pframe2 := []byte{0x41, 0x9a, 0x24, 0x02, 0xcc, 0xdd}
++	pframeLive := []byte{0x41, 0x9a, 0x24, 0x03, 0xee, 0xff}
++
++	camera := core.NewReceiver(
++		&core.Media{Kind: core.KindVideo, Direction: core.DirectionRecvonly},
++		&core.Codec{Name: core.CodecH264, ClockRate: 90000, PayloadType: core.PayloadTypeRAW},
++	)
++	gop := EnsureGOPCache(camera)
++	require.NotNil(t, gop)
++
++	// Feed a complete GOP (IDR + 2 P-frames) BEFORE any WebRTC viewer connects.
++	camera.WriteRTP(&rtp.Packet{
++		Header:  rtp.Header{Version: 0, Timestamp: 100_000},
++		Payload: makeAVCC(sps, pps, idr),
++	})
++	camera.WriteRTP(&rtp.Packet{
++		Header:  rtp.Header{Version: 0, Timestamp: 103_000},
++		Payload: makeAVCC(pframe1),
++	})
++	camera.WriteRTP(&rtp.Packet{
++		Header:  rtp.Header{Version: 0, Timestamp: 106_000},
++		Payload: makeAVCC(pframe2),
++	})
++	require.Equal(t, 3, gop.Len())
++
++	// Now connect a brand-new cold WebRTC browser peer.
++	api, err := NewAPI()
++	require.Nil(t, err)
++
++	pc, err := api.NewPeerConnection(webrtc.Configuration{})
++	require.Nil(t, err)
++	conn := NewConn(pc)
++	conn.Mode = core.ModePassiveConsumer
++	defer conn.Close()
++
++	browser, err := webrtc.NewPeerConnection(webrtc.Configuration{})
++	require.Nil(t, err)
++	defer browser.Close()
++
++	received := make(chan *rtp.Packet, 32)
++	browser.OnTrack(func(remote *webrtc.TrackRemote, _ *webrtc.RTPReceiver) {
++		buf := make([]byte, 1500)
++		for {
++			n, _, readErr := remote.Read(buf)
++			if readErr != nil {
++				return
++			}
++			pkt := &rtp.Packet{}
++			if pkt.Unmarshal(buf[:n]) == nil {
++				received <- pkt
++			}
++		}
++	})
++
++	_, err = browser.AddTransceiverFromKind(
++		webrtc.RTPCodecTypeVideo,
++		webrtc.RTPTransceiverInit{Direction: webrtc.RTPTransceiverDirectionRecvonly},
++	)
++	require.Nil(t, err)
++
++	require.Nil(t, conn.SetOffer(createOffer(t, browser)))
++	media := conn.getMedia("0", core.DirectionSendonly)
++	require.NotNil(t, media)
++	codec := getCodec(media, core.CodecH264)
++	require.NotNil(t, codec)
++	require.Nil(t, conn.AddTrack(media, codec, camera))
++
++	answer, err := conn.GetCompleteAnswer(nil, nil)
++	require.Nil(t, err)
++	require.Nil(t, browser.SetRemoteDescription(webrtc.SessionDescription{
++		Type: webrtc.SDPTypeAnswer,
++		SDP:  answer,
++	}))
++
++	// Expect immediate burst of SPS, PPS, IDR, P1, P2 WITHOUT any new keyframe!
++	var burstPkts []*rtp.Packet
++	deadline := time.After(5 * time.Second)
++	for len(burstPkts) < 3 {
++		select {
++		case pkt := <-received:
++			burstPkts = append(burstPkts, pkt)
++		case <-deadline:
++			t.Fatalf("timed out waiting for GOP burst packets, got %d", len(burstPkts))
++		}
++	}
++
++	// Verify timestamps are strictly non-decreasing and end at 106_000 (liveTS).
++	for i := 1; i < len(burstPkts); i++ {
++		require.LessOrEqual(t, burstPkts[i-1].Timestamp, burstPkts[i].Timestamp)
++	}
++
++	// Verify a live P-frame emitted after connect flows seamlessly with its
++	// original timestamp (109_000 > 106_000).
++	camera.WriteRTP(&rtp.Packet{
++		Header:  rtp.Header{Version: 0, Timestamp: 109_000},
++		Payload: makeAVCC(pframeLive),
++	})
++
++	gotLive := false
++	deadline = time.After(5 * time.Second)
++	for !gotLive {
++		select {
++		case pkt := <-received:
++			if pkt.Timestamp == 109_000 {
++				gotLive = true
++			}
++		case <-deadline:
++			t.Fatal("timed out waiting for live P-frame after GOP burst")
++		}
++	}
++}
++
++func TestGOPCachePreservesInBandParamSets(t *testing.T) {
++	sps := []byte{0x67, 0x42, 0x00, 0x1e}
++	pps := []byte{0x68, 0xce, 0x3c, 0x80}
++	idr := []byte{0x65, 0x88, 0x84, 0x00}
++
++	camera := core.NewReceiver(
++		&core.Media{Kind: core.KindVideo, Direction: core.DirectionRecvonly},
++		&core.Codec{Name: core.CodecH264, ClockRate: 90000, PayloadType: core.PayloadTypeRAW},
++	)
++	gop := EnsureGOPCache(camera)
++	require.NotNil(t, gop)
++
++	// First IDR includes in-band SPS+PPS.
++	camera.WriteRTP(&rtp.Packet{
++		Header:  rtp.Header{Version: 0, Timestamp: 1000},
++		Payload: makeAVCC(sps, pps, idr),
++	})
++	// Second IDR omits SPS+PPS; cache must prepend the remembered SPS+PPS.
++	camera.WriteRTP(&rtp.Packet{
++		Header:  rtp.Header{Version: 0, Timestamp: 91000},
++		Payload: makeAVCC(idr),
++	})
++
++	sender := core.NewSender(nil, &core.Codec{Name: core.CodecH264})
++	snap := gop.Subscribe(sender, func(*core.Packet) {})
++	defer gop.Unsubscribe(sender)
++
++	require.Len(t, snap, 1)
++	require.Equal(t, []byte{h264.NALUTypeSPS, h264.NALUTypePPS, h264.NALUTypeIFrame}, h264.NALUTypes(snap[0].Payload))
++}

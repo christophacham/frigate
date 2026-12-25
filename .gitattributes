@@ -7,4 +7,4 @@ CONTRIBUTING.md merge=ours
 .github/ISSUE_TEMPLATE/** merge=ours
 .github/DISCUSSION_TEMPLATE/** merge=ours
 .github/workflows/fork-build.yml merge=ours
-docker/fork/Dockerfile.overlay merge=ours
+docker/fork/** merge=ours
