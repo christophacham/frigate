@@ -8,6 +8,11 @@ import {
 } from "@/types/live";
 import { FrigateConfig } from "@/types/frigateConfig";
 import { webRTCIceServers } from "@/utils/webrtcUtil";
+import {
+  PooledWebRTCSession,
+  startParallelSignaling,
+  webrtcSessionPool,
+} from "@/utils/webrtcSessionPool";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import useSWR from "swr";
 
@@ -71,73 +76,61 @@ export default function WebRtcPlayer({
       console.error(
         `${camera} - WebRTC error '${error}': ${description} See the documentation: https://docs.frigate.video/configuration/live/#live-player-error-messages`,
       );
+      sessionFailedRef.current = true;
       onError?.(error);
     },
     [camera, onError],
   );
+  const handleErrorRef = useRef(handleError);
+  useEffect(() => {
+    handleErrorRef.current = handleError;
+  }, [handleError]);
 
   // camera states
 
+  const sessionRef = useRef<PooledWebRTCSession | undefined>(undefined);
   const pcRef = useRef<RTCPeerConnection | undefined>(undefined);
-  const wsRef = useRef<WebSocket | null>(null);
+  const sessionFailedRef = useRef(false);
+  const playingReportedRef = useRef(false);
+  const [sessionEpoch, setSessionEpoch] = useState(0);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   // Separate sendonly-audio connection for two-way talk: go2rtc only wires the
   // backchannel from a connection's initial offer.
   const micPcRef = useRef<RTCPeerConnection | undefined>(undefined);
   const micWsRef = useRef<WebSocket | null>(null);
-  const [bufferTimeout, setBufferTimeout] = useState<NodeJS.Timeout>();
-  const videoLoadTimeoutRef = useRef<NodeJS.Timeout>(undefined);
-
-  const PeerConnection = useCallback(
-    async (media: string) => {
-      if (!videoRef.current) {
-        return;
-      }
-
-      const pc = new RTCPeerConnection({
-        bundlePolicy: "max-bundle",
-        iceServers,
-      });
-
-      const localTracks = [];
-
-      if (/camera|microphone/.test(media)) {
-        const tracks = await getMediaTracks("user", {
-          video: media.indexOf("camera") >= 0,
-          audio: media.indexOf("microphone") >= 0,
-        });
-        tracks.forEach((track) => {
-          pc.addTransceiver(track, { direction: "sendonly" });
-          if (track.kind === "video") localTracks.push(track);
-        });
-      }
-
-      if (media.indexOf("display") >= 0) {
-        const tracks = await getMediaTracks("display", {
-          video: true,
-          audio: media.indexOf("speaker") >= 0,
-        });
-        tracks.forEach((track) => {
-          pc.addTransceiver(track, { direction: "sendonly" });
-          if (track.kind === "video") localTracks.push(track);
-        });
-      }
-
-      if (/video|audio/.test(media)) {
-        const tracks = ["video", "audio"]
-          .filter((kind) => media.indexOf(kind) >= 0)
-          .map(
-            (kind) =>
-              pc.addTransceiver(kind, { direction: "recvonly" }).receiver.track,
-          );
-        localTracks.push(...tracks);
-      }
-
-      videoRef.current.srcObject = new MediaStream(localTracks);
-      return pc;
-    },
-    [videoRef, iceServers],
+  const bufferTimeoutRef = useRef<ReturnType<typeof setTimeout> | undefined>(
+    undefined,
   );
+  const videoLoadTimeoutRef = useRef<ReturnType<typeof setTimeout> | undefined>(
+    undefined,
+  );
+
+  const reportReady = useCallback(() => {
+    if (videoLoadTimeoutRef.current) {
+      clearTimeout(videoLoadTimeoutRef.current);
+      videoLoadTimeoutRef.current = undefined;
+    }
+
+    if (videoRef.current && videoRef.current.videoWidth > 0) {
+      setFullResolution?.({
+        width: videoRef.current.videoWidth,
+        height: videoRef.current.videoHeight,
+      });
+    }
+
+    if (sessionRef.current) {
+      sessionRef.current.hasPlayedFrame = true;
+    }
+
+    if (!playingReportedRef.current) {
+      playingReportedRef.current = true;
+      onPlaying?.();
+    }
+  }, [onPlaying, setFullResolution]);
+  const reportReadyRef = useRef(reportReady);
+  useEffect(() => {
+    reportReadyRef.current = reportReady;
+  }, [reportReady]);
 
   async function getMediaTracks(
     media: string,
@@ -154,83 +147,73 @@ export default function WebRtcPlayer({
     }
   }
 
-  // Offer/answer/ICE exchange over the WebSocket; shared by both connections.
-  const startSignaling = useCallback((pc: RTCPeerConnection, ws: WebSocket) => {
-    ws.addEventListener("open", () => {
-      pc.addEventListener("icecandidate", (ev) => {
-        if (!ev.candidate) return;
-        ws.send(
-          JSON.stringify({
-            type: "webrtc/candidate",
-            value: ev.candidate.candidate,
-          }),
-        );
-      });
-
-      pc.createOffer()
-        .then((offer) => pc.setLocalDescription(offer))
-        .then(() => {
-          ws.send(
-            JSON.stringify({
-              type: "webrtc/offer",
-              value: pc.localDescription?.sdp,
-            }),
-          );
-        });
-    });
-
-    ws.addEventListener("message", (ev) => {
-      const msg = JSON.parse(ev.data);
-      if (msg.type === "webrtc/candidate") {
-        pc.addIceCandidate({ candidate: msg.value, sdpMid: "0" });
-      } else if (msg.type === "webrtc/answer") {
-        pc.setRemoteDescription({ type: "answer", sdp: msg.value });
-      }
-    });
-  }, []);
-
-  const connect = useCallback(
-    async (aPc: Promise<RTCPeerConnection | undefined>) => {
-      if (!aPc) {
-        return;
-      }
-
-      const pc = await aPc;
-      if (!pc) {
-        return;
-      }
-
-      pcRef.current = pc;
-      wsRef.current = new WebSocket(wsURL);
-      startSignaling(pc, wsRef.current);
-    },
-    [wsURL, startSignaling],
-  );
-
   useEffect(() => {
-    if (!videoRef.current) {
+    const video = videoRef.current;
+    if (!video || !playbackEnabled) {
       return;
     }
 
-    if (!playbackEnabled) {
-      return;
+    sessionFailedRef.current = false;
+    playingReportedRef.current = false;
+
+    const { session } = webrtcSessionPool.acquire(camera, wsURL, iceServers, {
+      onError: (description) => {
+        if (sessionRef.current === session) {
+          handleErrorRef.current("startup", description);
+        }
+      },
+    });
+
+    sessionRef.current = session;
+    pcRef.current = session.pc;
+    setSessionEpoch((epoch) => epoch + 1);
+
+    video.srcObject = session.stream;
+
+    // An adopted warm session may already have decoded data ready immediately
+    // on attach; ensure playback starts and clear the load timeout right away.
+    const playPromise = video.play();
+    if (playPromise) {
+      playPromise.catch(() => {
+        // Autoplay policies or rapid unmount aborts are handled by video events
+      });
     }
 
-    // No mic here. It's a separate connection, so toggling talk never reloads.
-    const aPc = PeerConnection("video+audio");
-    connect(aPc);
+    if (video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) {
+      reportReadyRef.current();
+    } else {
+      videoLoadTimeoutRef.current = setTimeout(() => {
+        handleErrorRef.current("stalled", "WebRTC connection timed out.");
+      }, 5000);
+    }
 
     return () => {
-      if (wsRef.current) {
-        wsRef.current.close();
-        wsRef.current = null;
+      if (videoLoadTimeoutRef.current) {
+        clearTimeout(videoLoadTimeoutRef.current);
+        videoLoadTimeoutRef.current = undefined;
       }
-      if (pcRef.current) {
-        pcRef.current.close();
-        pcRef.current = undefined;
+      if (bufferTimeoutRef.current) {
+        clearTimeout(bufferTimeoutRef.current);
+        bufferTimeoutRef.current = undefined;
+      }
+
+      if (video.srcObject === session.stream) {
+        video.srcObject = null;
+      }
+
+      sessionRef.current = undefined;
+      pcRef.current = undefined;
+
+      if (sessionFailedRef.current) {
+        session.close();
+      } else {
+        // Park healthy connections briefly so route handoffs (dashboard <->
+        // single camera) and brief remounts attach in <16ms without waiting
+        // for a new ICE/DTLS handshake and keyframe.
+        webrtcSessionPool.park(session);
       }
     };
-  }, [camera, connect, PeerConnection, pcRef, videoRef, playbackEnabled]);
+  }, [camera, wsURL, iceServers, playbackEnabled]);
 
   // Backchannel connection, alive only while the mic is on.
   useEffect(() => {
@@ -258,6 +241,7 @@ export default function WebRtcPlayer({
 
       const pc = new RTCPeerConnection({
         bundlePolicy: "max-bundle",
+        iceCandidatePoolSize: 2,
         iceServers,
       });
       tracks.forEach((track) =>
@@ -267,20 +251,17 @@ export default function WebRtcPlayer({
       micPcRef.current = pc;
       const ws = new WebSocket(wsURL);
       micWsRef.current = ws;
-      startSignaling(pc, ws);
-
-      // go2rtc sends an error instead of an answer when it can't attach the
-      // microphone to the camera's backchannel.
-      ws.addEventListener("message", (ev) => {
-        const msg = JSON.parse(ev.data);
-        if (msg.type !== "error" || cancelled) {
-          return;
-        }
-        // eslint-disable-next-line no-console
-        console.error(
-          `${camera} - Two-way talk error: ${msg.value} See the documentation: https://docs.frigate.video/configuration/live/#two-way-talk`,
-        );
-        onMicrophoneError?.("refused");
+      startParallelSignaling(pc, ws, {
+        onError: (detail) => {
+          if (cancelled) {
+            return;
+          }
+          // eslint-disable-next-line no-console
+          console.error(
+            `${camera} - Two-way talk error: ${detail} See the documentation: https://docs.frigate.video/configuration/live/#two-way-talk`,
+          );
+          onMicrophoneError?.("refused");
+        },
       });
     })();
 
@@ -300,7 +281,6 @@ export default function WebRtcPlayer({
     microphoneEnabled,
     playbackEnabled,
     wsURL,
-    startSignaling,
     iceServers,
     camera,
     onMicrophoneError,
@@ -329,33 +309,6 @@ export default function WebRtcPlayer({
 
     videoRef.current.volume = volume;
   }, [volume, videoRef]);
-
-  useEffect(() => {
-    videoLoadTimeoutRef.current = setTimeout(() => {
-      handleError("stalled", "WebRTC connection timed out.");
-    }, 5000);
-
-    return () => {
-      if (videoLoadTimeoutRef.current) {
-        clearTimeout(videoLoadTimeoutRef.current);
-      }
-    };
-    // we know that these deps are correct
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
-  const handleLoadedData = () => {
-    if (videoLoadTimeoutRef.current) {
-      clearTimeout(videoLoadTimeoutRef.current);
-    }
-    if (videoRef.current) {
-      setFullResolution?.({
-        width: videoRef.current.videoWidth,
-        height: videoRef.current.videoHeight,
-      });
-    }
-    onPlaying?.();
-  };
 
   // stats and health samples
 
@@ -450,9 +403,9 @@ export default function WebRtcPlayer({
         });
       }
     };
-    // we need to listen on the value of the ref
+    // sessionEpoch ensures we re-subscribe whenever a new PeerConnection attaches
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pcRef, pcRef.current, getStats, sampleHealth]);
+  }, [sessionEpoch, getStats, sampleHealth]);
 
   return (
     <video
@@ -462,7 +415,8 @@ export default function WebRtcPlayer({
       autoPlay
       playsInline
       muted={!audioEnabled}
-      onLoadedData={handleLoadedData}
+      onLoadedData={reportReady}
+      onPlaying={reportReady}
       onProgress={
         onError != undefined
           ? () => {
@@ -470,24 +424,22 @@ export default function WebRtcPlayer({
                 return;
               }
 
-              if (bufferTimeout) {
-                clearTimeout(bufferTimeout);
-                setBufferTimeout(undefined);
+              if (bufferTimeoutRef.current) {
+                clearTimeout(bufferTimeoutRef.current);
+                bufferTimeoutRef.current = undefined;
               }
 
-              setBufferTimeout(
-                setTimeout(() => {
-                  if (
-                    document.visibilityState === "visible" &&
-                    pcRef.current != undefined
-                  ) {
-                    handleError(
-                      "stalled",
-                      "Media playback has stalled after 3 seconds due to insufficient buffering or a network interruption.",
-                    );
-                  }
-                }, 3000),
-              );
+              bufferTimeoutRef.current = setTimeout(() => {
+                if (
+                  document.visibilityState === "visible" &&
+                  pcRef.current != undefined
+                ) {
+                  handleError(
+                    "stalled",
+                    "Media playback has stalled after 3 seconds due to insufficient buffering or a network interruption.",
+                  );
+                }
+              }, 3000);
             }
           : undefined
       }

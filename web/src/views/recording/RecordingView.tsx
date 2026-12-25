@@ -310,6 +310,7 @@ export function RecordingView({
   // scrubbing and timeline state
 
   const [scrubbing, setScrubbing] = useState(false);
+  const wasScrubbingRef = useRef(false);
   const [currentTime, setCurrentTime] = useState<number>(startTime);
   const [playerTime, setPlayerTime] = useState(startTime);
 
@@ -326,6 +327,27 @@ export function RecordingView({
       }
     },
     [chunkedTimeRange],
+  );
+
+  // Imperative 60-120Hz scrub handler driven directly from the timeline's rAF
+  // loop so preview scrubbing and speculative HLS pre-seek never wait for
+  // throttled React state commits.
+  const handleImperativeScrub = useCallback(
+    (time: number) => {
+      if (
+        time > currentTimeRange.before + 60 ||
+        time < currentTimeRange.after - 60
+      ) {
+        updateSelectedSegment(time);
+        return;
+      }
+
+      mainControllerRef.current?.scrubToTimestamp(time);
+      Object.values(previewRefs.current).forEach((controller) => {
+        controller.scrubToTimestamp(time);
+      });
+    },
+    [currentTimeRange, updateSelectedSegment],
   );
 
   useEffect(() => {
@@ -428,8 +450,11 @@ export function RecordingView({
   }, [navigate, recording?.navigationSource]);
 
   useEffect(() => {
+    const justReleasedScrub = wasScrubbingRef.current && !scrubbing;
+    wasScrubbingRef.current = scrubbing;
+
     if (!scrubbing && !selectingRange) {
-      if (Math.abs(currentTime - playerTime) > 10) {
+      if (justReleasedScrub || Math.abs(currentTime - playerTime) > 10) {
         if (
           currentTimeRange.after <= currentTime &&
           currentTimeRange.before >= currentTime
@@ -1130,6 +1155,7 @@ export function RecordingView({
             }
             setCurrentTime={setCurrentTime}
             manuallySetCurrentTime={manuallySetCurrentTime}
+            onScrubTime={handleImperativeScrub}
             setScrubbing={setScrubbing}
             setExportRange={
               debugReplayMode == "timeline"
@@ -1158,6 +1184,7 @@ type TimelineProps = {
   isPlaying?: boolean;
   setCurrentTime: React.Dispatch<React.SetStateAction<number>>;
   manuallySetCurrentTime: (time: number, force: boolean) => void;
+  onScrubTime: (time: number) => void;
   setScrubbing: React.Dispatch<React.SetStateAction<boolean>>;
   setExportRange: React.Dispatch<React.SetStateAction<TimeRange | undefined>>;
   onAnalysisOpen: (open: boolean) => void;
@@ -1175,6 +1202,7 @@ function Timeline({
   isPlaying,
   setCurrentTime,
   manuallySetCurrentTime,
+  onScrubTime,
   setScrubbing,
   setExportRange,
   onAnalysisOpen,
@@ -1362,6 +1390,7 @@ function Timeline({
                 setExportEndTime={setExportEndTime}
                 handlebarTime={currentTime}
                 setHandlebarTime={setCurrentTime}
+                onHandlebarScrub={onScrubTime}
                 events={mainCameraReviewItems}
                 motion_events={motionData ?? []}
                 noRecordingRanges={noRecordings ?? []}

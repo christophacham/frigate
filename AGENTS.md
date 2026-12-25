@@ -215,6 +215,7 @@ Key rules enforced:
 - Test edge cases and error conditions
 - Mock external dependencies (cameras, APIs, hardware)
 - Use fixtures for test data
+- For performance changes, verify with local before-and-after benchmarks (e.g. headless browser or ephemeral containers on isolated ports) without touching running instances
 
 ## Development Commands
 

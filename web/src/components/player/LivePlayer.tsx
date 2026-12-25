@@ -30,6 +30,10 @@ import { useCameraFriendlyName } from "@/hooks/use-camera-friendly-name";
 import { ImageShadowOverlay } from "../overlay/ImageShadowOverlay";
 import { getTranslatedLabel } from "@/utils/i18n";
 import { formatList } from "@/utils/stringUtil";
+import useSWR from "swr";
+import { FrigateConfig } from "@/types/frigateConfig";
+import { webRTCIceServers } from "@/utils/webrtcUtil";
+import { webrtcSessionPool } from "@/utils/webrtcSessionPool";
 
 type LivePlayerProps = {
   cameraRef?: (ref: HTMLDivElement | null) => void;
@@ -89,6 +93,18 @@ export default function LivePlayer({
   onLiveAspectChange,
 }: LivePlayerProps) {
   const { t } = useTranslation(["components/player"]);
+  const { data: config } = useSWR<FrigateConfig>("config");
+  const prewarmTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(
+    undefined,
+  );
+
+  const iceServersKey = JSON.stringify(
+    config?.go2rtc?.webrtc?.ice_servers ?? [],
+  );
+  const iceServers = useMemo(
+    () => webRTCIceServers(JSON.parse(iceServersKey)),
+    [iceServersKey],
+  );
 
   const internalContainerRef = useRef<HTMLDivElement | null>(null);
   const overlayRef = useRef<HTMLDivElement | null>(null);
@@ -181,6 +197,36 @@ export default function LivePlayer({
     liveReadyRef.current = liveReady;
     cameraActiveRef.current = cameraActive;
   }, [liveReady, cameraActive]);
+
+  const triggerWebRTCPrewarm = useCallback(() => {
+    if (
+      preferredLiveMode !== "webrtc" ||
+      !autoLive ||
+      !streamName ||
+      !cameraEnabled ||
+      offline ||
+      liveReadyRef.current
+    ) {
+      return;
+    }
+    const wsURL = `${baseUrl.replace(/^http/, "ws")}live/webrtc/api/ws?src=${streamName}`;
+    webrtcSessionPool.prewarm(streamName, wsURL, iceServers);
+  }, [
+    preferredLiveMode,
+    autoLive,
+    streamName,
+    cameraEnabled,
+    offline,
+    iceServers,
+  ]);
+
+  useEffect(() => {
+    return () => {
+      if (prewarmTimerRef.current) {
+        clearTimeout(prewarmTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (!autoLive || !liveReady) {
@@ -316,7 +362,7 @@ export default function LivePlayer({
     player = (
       <WebRtcPlayer
         key={`webrtc_${streamName}_${key}`}
-        className={`size-full ${liveReady ? "" : "hidden"}`}
+        className={`size-full ${liveReady ? "" : "pointer-events-none opacity-0"}`}
         camera={streamName}
         playbackEnabled={cameraActive || liveReady}
         getStats={showStats}
@@ -410,6 +456,19 @@ export default function LivePlayer({
         className,
       )}
       onClick={onClick}
+      onPointerEnter={() => {
+        if (prewarmTimerRef.current) {
+          clearTimeout(prewarmTimerRef.current);
+        }
+        prewarmTimerRef.current = setTimeout(triggerWebRTCPrewarm, 60);
+      }}
+      onPointerLeave={() => {
+        if (prewarmTimerRef.current) {
+          clearTimeout(prewarmTimerRef.current);
+          prewarmTimerRef.current = undefined;
+        }
+      }}
+      onPointerDown={triggerWebRTCPrewarm}
       onAuxClick={(e) => {
         if (e.button === 1) {
           window.open(`${baseUrl}#${cameraConfig.name}`, "_blank")?.focus();

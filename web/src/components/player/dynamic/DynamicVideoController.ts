@@ -14,6 +14,14 @@ type PlayerMode = "playback" | "scrubbing";
 // anyway; long enough that a normally completing seek always wins
 const SEEK_PLAY_FALLBACK_MS = 1000;
 
+// pause threshold while dragging before speculatively pre-seeking the hidden
+// HLS player so releasing the handlebar reveals an already-decoded HD frame
+const PRESEEK_DEBOUNCE_MS = 80;
+
+// within this window of an already-decoded frame, resume immediately without
+// waiting for another seeked cycle
+const INSTANT_RESUME_TOLERANCE_S = 0.25;
+
 export class DynamicVideoController {
   // main state
   public camera = "";
@@ -21,6 +29,7 @@ export class DynamicVideoController {
   private previewController: PreviewController;
   private setNoRecording: (noRecs: boolean) => void;
   private setFocusedItem: (timeline: TrackingDetailsSequence) => void;
+  private onPreseek?: (seekSeconds: number) => void;
   private playerMode: PlayerMode = "playback";
 
   // playback
@@ -28,6 +37,7 @@ export class DynamicVideoController {
   private timeRange: TimeRange = { after: 0, before: 0 };
   private inpointOffset: number = 0;
   private annotationOffset: number;
+  private preseekTimer: ReturnType<typeof setTimeout> | undefined = undefined;
 
   constructor(
     camera: string,
@@ -37,6 +47,7 @@ export class DynamicVideoController {
     defaultMode: PlayerMode,
     setNoRecording: (noRecs: boolean) => void,
     setFocusedItem: (timeline: TrackingDetailsSequence) => void,
+    onPreseek?: (seekSeconds: number) => void,
   ) {
     this.camera = camera;
     this.playerController = playerController;
@@ -45,6 +56,7 @@ export class DynamicVideoController {
     this.playerMode = defaultMode;
     this.setNoRecording = setNoRecording;
     this.setFocusedItem = setFocusedItem;
+    this.onPreseek = onPreseek;
   }
 
   newPlayback(newPlayback: DynamicPlayback) {
@@ -56,11 +68,24 @@ export class DynamicVideoController {
     );
   }
 
+  dispose() {
+    this.cancelPreseek();
+  }
+
+  private cancelPreseek() {
+    if (this.preseekTimer !== undefined) {
+      clearTimeout(this.preseekTimer);
+      this.preseekTimer = undefined;
+    }
+  }
+
   play() {
+    this.cancelPreseek();
     this.playerController.play();
   }
 
   pause() {
+    this.cancelPreseek();
     this.playerController.pause();
   }
 
@@ -68,7 +93,87 @@ export class DynamicVideoController {
     return !this.playerController.paused && !this.playerController.ended;
   }
 
+  isTimeBuffered(time: number): boolean {
+    if (time < this.timeRange.after || time > this.timeRange.before) {
+      return false;
+    }
+    const seekSeconds = calculateSeekPosition(
+      time,
+      this.recordings,
+      this.inpointOffset,
+    );
+    if (seekSeconds === undefined) {
+      return false;
+    }
+
+    const buffered = this.playerController.buffered;
+    for (let i = 0; i < buffered.length; i++) {
+      if (seekSeconds >= buffered.start(i) && seekSeconds <= buffered.end(i)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  isDecodedNearTime(time: number): boolean {
+    if (
+      this.playerController.readyState < HTMLMediaElement.HAVE_CURRENT_DATA ||
+      time < this.timeRange.after ||
+      time > this.timeRange.before
+    ) {
+      return false;
+    }
+    const seekSeconds = calculateSeekPosition(
+      time,
+      this.recordings,
+      this.inpointOffset,
+    );
+    if (seekSeconds === undefined) {
+      return false;
+    }
+    return (
+      Math.abs(this.playerController.currentTime - seekSeconds) <=
+      INSTANT_RESUME_TOLERANCE_S
+    );
+  }
+
+  /**
+   * Speculatively positions the hidden paused HLS player while the user pauses
+   * mid-drag so the target 2s segment is already fetched and decoded by the
+   * time the handlebar is released.
+   */
+  preseekToTimestamp(time: number) {
+    if (time < this.timeRange.after || time > this.timeRange.before) {
+      return;
+    }
+
+    const seekSeconds = calculateSeekPosition(
+      time,
+      this.recordings,
+      this.inpointOffset,
+    );
+    if (seekSeconds === undefined) {
+      return;
+    }
+
+    if (
+      Math.abs(this.playerController.currentTime - seekSeconds) <=
+      INSTANT_RESUME_TOLERANCE_S
+    ) {
+      return;
+    }
+
+    if (!this.playerController.paused) {
+      this.playerController.pause();
+    }
+
+    this.onPreseek?.(seekSeconds);
+    this.playerController.currentTime = seekSeconds;
+  }
+
   seekToTimestamp(time: number, play: boolean = false) {
+    this.cancelPreseek();
+
     // a seek outside the current playback window is a no-op: the view
     // moves its anchor and chunk on such seeks, and the rebuilt source
     // resumes at the anchor (startPosition plus the post-load seek).
@@ -92,10 +197,17 @@ export class DynamicVideoController {
       return;
     }
 
-    if (this.playerController.currentTime === seekSeconds) {
-      // seeking to the current position fires no seeked event, so apply
-      // the play intent directly (this includes position 0, which the
-      // player sits at before its first seek)
+    // Fast path: if already at the target frame (e.g. from speculative
+    // pre-seek while dragging or seeking to the exact current position),
+    // skip the seeked roundtrip and play immediately in <16ms.
+    if (
+      this.playerController.currentTime === seekSeconds ||
+      (Math.abs(this.playerController.currentTime - seekSeconds) <=
+        INSTANT_RESUME_TOLERANCE_S &&
+        this.playerController.readyState >=
+          HTMLMediaElement.HAVE_CURRENT_DATA &&
+        !this.playerController.seeking)
+    ) {
       if (play) {
         playWithTemporaryMuteFallback(this.playerController);
       } else {
@@ -179,6 +291,18 @@ export class DynamicVideoController {
     if (this.playerMode != "scrubbing") {
       this.playerMode = "scrubbing";
       this.playerController.pause();
+    }
+
+    // Speculatively pre-seek the hidden HLS player when the user pauses on a
+    // timestamp while dragging so release starts HD playback in <16ms.
+    this.cancelPreseek();
+    if (time >= this.timeRange.after && time <= this.timeRange.before) {
+      this.preseekTimer = setTimeout(() => {
+        this.preseekTimer = undefined;
+        if (this.playerMode === "scrubbing") {
+          this.preseekToTimestamp(time);
+        }
+      }, PRESEEK_DEBOUNCE_MS);
     }
   }
 

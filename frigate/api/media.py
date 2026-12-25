@@ -2,12 +2,15 @@
 
 import asyncio
 import glob
+import json
 import logging
 import math
 import os
 import subprocess as sp
 import tempfile
+import threading
 import time
+from collections import OrderedDict
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from enum import Enum
@@ -69,6 +72,7 @@ from frigate.util.image import (
 from frigate.util.object import create_empty_regions_grid
 from frigate.util.recording_coverage import (
     build_spans,
+    get_recordings_db_version,
     null_audio_glitches,
     plan_clip,
     recording_overlap,
@@ -89,6 +93,18 @@ CLIP_STDERR_LOG_BYTES = 8192
 
 # how long a drained clip download waits for ffmpeg to exit on its own
 CLIP_FFMPEG_EXIT_TIMEOUT = 10
+
+# In-process post-auth cache of serialized nginx-vod mapping payloads.
+# Auth runs in route dependencies before _vod_response(), and each response
+# keeps "cache": false so nginx-vod never bypasses require_camera_access.
+# Keyed with SQLite's (conn_id, total_changes, PRAGMA data_version) token so
+# any recording insert or delete invalidates immediately with zero stale reads.
+_VOD_CACHE_MAX_ENTRIES = 256
+_vod_cache_lock = threading.Lock()
+_vod_response_cache: OrderedDict[
+    tuple[str, float, float, bool, str | None],
+    tuple[tuple[int, int, int, int], bytes],
+] = OrderedDict()
 
 
 class VodStreamPreference(str, Enum):
@@ -691,7 +707,7 @@ async def _vod_response(
     end_ts: float,
     force_discontinuity: bool = False,
     stream_preference: str | None = None,
-) -> JSONResponse:
+) -> Response:
     """Build an nginx-vod mapping JSON for a camera over a timestamp range.
 
     Always a single-sequence mapping; quality selection happens in the
@@ -705,6 +721,25 @@ async def _vod_response(
         stream_preference: Pin the manifest to one stream type ("main" or
             "sub"), serving only that stream's recordings
     """
+    cache_key = (
+        camera_name,
+        start_ts,
+        end_ts,
+        force_discontinuity,
+        stream_preference,
+    )
+    db_version = get_recordings_db_version()
+    if db_version is not None:
+        with _vod_cache_lock:
+            cached = _vod_response_cache.get(cache_key)
+            if cached is not None and cached[0] == db_version:
+                _vod_response_cache.move_to_end(cache_key)
+                return Response(
+                    content=cached[1],
+                    status_code=200,
+                    media_type="application/json",
+                )
+
     logger.debug(
         "VOD: Generating VOD for %s from %s to %s with force_discontinuity=%s",
         camera_name,
@@ -830,7 +865,20 @@ async def _vod_response(
         # clip-indexed naming is what makes nginx-vod emit per-clip
         # EXT-X-MAP outside of its live mode
         content["initialClipIndex"] = 1
-    return JSONResponse(content=content)
+
+    body_bytes = json.dumps(content, separators=(",", ":")).encode("utf-8")
+    if db_version is not None:
+        with _vod_cache_lock:
+            _vod_response_cache[cache_key] = (db_version, body_bytes)
+            _vod_response_cache.move_to_end(cache_key)
+            while len(_vod_response_cache) > _VOD_CACHE_MAX_ENTRIES:
+                _vod_response_cache.popitem(last=False)
+
+    return Response(
+        content=body_bytes,
+        status_code=200,
+        media_type="application/json",
+    )
 
 
 @router.get(
@@ -1948,24 +1996,24 @@ async def preview_thumbnail(request: Request, file_name: str):
 
     safe_file_name_current = sanitize_filename(file_name)
     preview_dir = os.path.join(CACHE_DIR, "preview_frames")
+    file_path = os.path.join(preview_dir, safe_file_name_current)
 
-    try:
-        with open(
-            os.path.join(preview_dir, safe_file_name_current), "rb"
-        ) as image_file:
-            jpg_bytes = image_file.read()
-    except FileNotFoundError:
+    if not os.path.isfile(file_path):
         return JSONResponse(
             content=({"success": False, "message": "Image file not found"}),
             status_code=404,
         )
 
-    return Response(
-        jpg_bytes,
+    # X-Accel-Redirect lets nginx serve directly from /tmp/cache via sendfile
+    # without blocking FastAPI's event loop on file reads; FileResponse still
+    # streams the image directly when accessed without nginx (e.g. unit tests).
+    return FileResponse(
+        file_path,
         media_type="image/webp",
         headers={
             "Content-Type": "image/webp",
             "Cache-Control": "private, max-age=31536000",
+            "X-Accel-Redirect": f"/cache/preview_frames/{safe_file_name_current}",
         },
     )
 

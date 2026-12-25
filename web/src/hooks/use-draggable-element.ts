@@ -27,6 +27,7 @@ type DraggableElementProps = {
   draggableElementEarliestTime?: number;
   draggableElementLatestTime?: number;
   setDraggableElementTime?: React.Dispatch<React.SetStateAction<number>>;
+  onScrubTime?: (time: number) => void;
   alignSetTimeToSegment?: boolean;
   initialScrollIntoViewOnly?: boolean;
   draggableElementTimeRef: React.MutableRefObject<HTMLDivElement | null>;
@@ -52,6 +53,7 @@ function useDraggableElement({
   draggableElementEarliestTime,
   draggableElementLatestTime,
   setDraggableElementTime,
+  onScrubTime,
   alignSetTimeToSegment = false,
   initialScrollIntoViewOnly,
   draggableElementTimeRef,
@@ -67,13 +69,18 @@ function useDraggableElement({
 }: DraggableElementProps) {
   const { data: config } = useSWR<FrigateConfig>("config");
 
-  const [clientYPosition, setClientYPosition] = useState<number | null>(null);
-  const [initialClickAdjustment, setInitialClickAdjustment] = useState(0);
+  const clientYPositionRef = useRef<number | null>(null);
+  const initialClickAdjustmentRef = useRef(0);
+  const dragRafRef = useRef<number | null>(null);
+  const isDraggingRef = useRef(isDragging);
+  isDraggingRef.current = isDragging;
+  const onScrubTimeRef = useRef(onScrubTime);
+  onScrubTimeRef.current = onScrubTime;
   const lastDragTimeCommitRef = useRef(0);
   const pendingDragTimeRef = useRef<number | null>(null);
   const [elementScrollIntoView, setElementScrollIntoView] = useState(true);
-  const [scrollEdgeSize, setScrollEdgeSize] = useState<number>();
-  const [fullTimelineHeight, setFullTimelineHeight] = useState<number>();
+  const scrollEdgeSizeRef = useRef<number>(0);
+  const fullTimelineHeightRef = useRef<number>(0);
   const { alignStartDateToTimeline, getCumulativeScrollTop, segmentHeight } =
     useTimelineUtils({
       segmentDuration: segmentDuration,
@@ -87,44 +94,6 @@ function useDraggableElement({
     elementRef: timelineRef,
   });
 
-  const draggingAtTopEdge = useMemo(() => {
-    if (clientYPosition && timelineRef.current && scrollEdgeSize) {
-      const timelineRect = timelineRef.current.getBoundingClientRect();
-      const timelineTopAbsolute = timelineRect.top;
-      return (
-        clientYPosition - timelineTopAbsolute < scrollEdgeSize && isDragging
-      );
-    }
-  }, [clientYPosition, timelineRef, isDragging, scrollEdgeSize]);
-
-  const draggingAtBottomEdge = useMemo(() => {
-    if (clientYPosition && timelineRef.current && scrollEdgeSize) {
-      const timelineRect = timelineRef.current.getBoundingClientRect();
-      const timelineTopAbsolute = timelineRect.top;
-      const timelineHeightAbsolute = timelineRect.height;
-      return (
-        timelineTopAbsolute + timelineHeightAbsolute - clientYPosition <
-          scrollEdgeSize && isDragging
-      );
-    }
-  }, [clientYPosition, timelineRef, isDragging, scrollEdgeSize]);
-
-  const getClientYPosition = useCallback(
-    (e: MouseEvent | TouchEvent) => {
-      let clientY;
-      if ("TouchEvent" in window && e instanceof TouchEvent) {
-        clientY = e.touches[0].clientY;
-      } else if (e instanceof MouseEvent) {
-        clientY = e.clientY;
-      }
-
-      if (clientY) {
-        setClientYPosition(clientY);
-      }
-    },
-    [setClientYPosition],
-  );
-
   const handleMouseDown = useCallback(
     (
       e: React.MouseEvent<HTMLDivElement> | React.TouchEvent<HTMLDivElement>,
@@ -136,6 +105,7 @@ function useDraggableElement({
       }
       e.stopPropagation();
       setIsDragging(true);
+      isDraggingRef.current = true;
       pendingDragTimeRef.current = null;
 
       let clientY;
@@ -148,9 +118,10 @@ function useDraggableElement({
         const draggableElementRect =
           draggableElementRef.current.getBoundingClientRect();
         if (!isDragging) {
-          setInitialClickAdjustment(clientY - draggableElementRect.top);
+          initialClickAdjustmentRef.current =
+            clientY - draggableElementRect.top;
         }
-        setClientYPosition(clientY);
+        clientYPositionRef.current = clientY;
       }
     },
     // we know that these deps are correct
@@ -162,9 +133,15 @@ function useDraggableElement({
     (e: MouseEvent | TouchEvent) => {
       e.preventDefault();
       e.stopPropagation();
+      if (dragRafRef.current !== null) {
+        cancelAnimationFrame(dragRafRef.current);
+        dragRafRef.current = null;
+      }
       if (isDragging) {
         setIsDragging(false);
-        setInitialClickAdjustment(0);
+        isDraggingRef.current = false;
+        initialClickAdjustmentRef.current = 0;
+        clientYPositionRef.current = null;
 
         if (pendingDragTimeRef.current !== null && setDraggableElementTime) {
           setDraggableElementTime(pendingDragTimeRef.current);
@@ -265,6 +242,158 @@ function useDraggableElement({
     ],
   );
 
+  // Process drag position in a single requestAnimationFrame loop off React's
+  // render path so scrubbing runs at 60-120Hz with zero per-pixel re-renders.
+  const processDragFrame = useCallback(() => {
+    dragRafRef.current = null;
+    const clientY = clientYPositionRef.current;
+    const fullTimelineHeight = fullTimelineHeightRef.current;
+    const scrollEdgeSize = scrollEdgeSizeRef.current;
+
+    if (
+      !timelineRef.current ||
+      !showDraggableElement ||
+      !isDraggingRef.current ||
+      clientY === null ||
+      segments.length === 0 ||
+      !fullTimelineHeight
+    ) {
+      return;
+    }
+
+    const { scrollTop: scrolled } = timelineRef.current;
+    const parentScrollTop = getCumulativeScrollTop(timelineRef.current);
+
+    // bottom of timeline
+    const elementEarliest = draggableElementEarliestTime
+      ? timestampToPixels(draggableElementEarliestTime)
+      : fullTimelineHeight - segmentHeight * 1.5;
+
+    // top of timeline - default 2 segments added for draggableElement visibility
+    const elementLatest = draggableElementLatestTime
+      ? timestampToPixels(draggableElementLatestTime)
+      : segmentHeight * 1.5;
+
+    const timelineRect = timelineRef.current.getBoundingClientRect();
+    const timelineTopAbsolute = timelineRect.top;
+    const timelineHeightAbsolute = timelineRect.height;
+
+    const newElementPosition = Math.min(
+      elementEarliest,
+      Math.max(
+        elementLatest,
+        clientY -
+          timelineTopAbsolute +
+          parentScrollTop -
+          initialClickAdjustmentRef.current,
+      ),
+    );
+
+    if (
+      newElementPosition >= elementEarliest ||
+      newElementPosition <= elementLatest
+    ) {
+      return;
+    }
+
+    const start = Math.max(0, Math.floor(scrolled / segmentHeight));
+    const relativePosition = newElementPosition - scrolled;
+    const segmentIndex =
+      Math.floor(relativePosition / segmentHeight) + start + 1;
+
+    const targetSegmentTime = segments[segmentIndex];
+    if (targetSegmentTime === undefined) return;
+
+    const segmentStart = segmentIndex * segmentHeight - scrolled;
+    const offset = Math.min(segmentStart - relativePosition, segmentHeight);
+
+    const atTopEdge =
+      scrollEdgeSize > 0 && clientY - timelineTopAbsolute < scrollEdgeSize;
+    const atBottomEdge =
+      scrollEdgeSize > 0 &&
+      timelineTopAbsolute + timelineHeightAbsolute - clientY < scrollEdgeSize;
+
+    if (atTopEdge) {
+      const intensity = Math.max(
+        0,
+        (scrollEdgeSize - (clientY - timelineTopAbsolute)) / scrollEdgeSize,
+      );
+      timelineRef.current.scrollTop -= segmentHeight * intensity;
+    } else if (atBottomEdge) {
+      const intensity = Math.max(
+        0,
+        (clientY -
+          timelineTopAbsolute -
+          (timelineHeightAbsolute - scrollEdgeSize)) /
+          scrollEdgeSize,
+      );
+      const newScrollTop = Math.min(
+        fullTimelineHeight - segmentHeight,
+        timelineRef.current.scrollTop + segmentHeight * intensity,
+      );
+      timelineRef.current.scrollTop = newScrollTop;
+    }
+
+    const setTime = alignSetTimeToSegment
+      ? targetSegmentTime
+      : targetSegmentTime + segmentDuration * (offset / segmentHeight);
+
+    // Mutate handlebar DOM directly inside this animation frame (no nested rAF)
+    const thumb = draggableElementRef.current;
+    if (thumb) {
+      thumb.style.top = `${newElementPosition}px`;
+      if (setDraggableElementPosition) {
+        setDraggableElementPosition(newElementPosition);
+      }
+      if (draggableElementTimeRef.current) {
+        draggableElementTimeRef.current.textContent =
+          getFormattedTimestamp(setTime);
+      }
+    }
+
+    const newTime =
+      targetSegmentTime + segmentDuration * (offset / segmentHeight);
+
+    // Imperative 60-120Hz scrub callback directly drives preview players
+    // without waiting for React state commits
+    onScrubTimeRef.current?.(newTime);
+
+    if (setDraggableElementTime) {
+      const now = performance.now();
+
+      // Throttle React state commits while imperative preview scrubbing runs at full rAF rate
+      if (now - lastDragTimeCommitRef.current >= DRAG_STATE_COMMIT_MS) {
+        lastDragTimeCommitRef.current = now;
+        pendingDragTimeRef.current = null;
+        setDraggableElementTime(newTime);
+      } else {
+        // Hold the newest value; handleMouseUp flushes it so the
+        // release still lands exactly where the handle was dropped.
+        pendingDragTimeRef.current = newTime;
+      }
+    }
+
+    if (atTopEdge || atBottomEdge) {
+      dragRafRef.current = requestAnimationFrame(processDragFrame);
+    }
+  }, [
+    alignSetTimeToSegment,
+    draggableElementEarliestTime,
+    draggableElementLatestTime,
+    draggableElementRef,
+    draggableElementTimeRef,
+    getCumulativeScrollTop,
+    getFormattedTimestamp,
+    segmentDuration,
+    segmentHeight,
+    segments,
+    setDraggableElementPosition,
+    setDraggableElementTime,
+    showDraggableElement,
+    timelineRef,
+    timestampToPixels,
+  ]);
+
   const handleMouseMove = useCallback(
     (e: MouseEvent | TouchEvent) => {
       if (
@@ -275,163 +404,31 @@ function useDraggableElement({
         return;
       }
 
-      getClientYPosition(e);
-    },
+      let clientY: number | undefined;
+      if ("TouchEvent" in window && e instanceof TouchEvent) {
+        clientY = e.touches[0]?.clientY;
+      } else if (e instanceof MouseEvent) {
+        clientY = e.clientY;
+      }
 
-    [contentRef, draggableElementRef, timelineRef, getClientYPosition],
+      if (clientY !== undefined) {
+        clientYPositionRef.current = clientY;
+        if (dragRafRef.current === null) {
+          dragRafRef.current = requestAnimationFrame(processDragFrame);
+        }
+      }
+    },
+    [contentRef, draggableElementRef, timelineRef, processDragFrame],
   );
 
   useEffect(() => {
-    let animationFrameId: number | null = null;
-
-    const handleScroll = () => {
-      if (
-        timelineRef.current &&
-        showDraggableElement &&
-        isDragging &&
-        clientYPosition &&
-        segments.length > 0 &&
-        fullTimelineHeight
-      ) {
-        const { scrollTop: scrolled } = timelineRef.current;
-
-        const parentScrollTop = getCumulativeScrollTop(timelineRef.current);
-
-        // bottom of timeline
-        const elementEarliest = draggableElementEarliestTime
-          ? timestampToPixels(draggableElementEarliestTime)
-          : fullTimelineHeight - segmentHeight * 1.5;
-
-        // top of timeline - default 2 segments added for draggableElement visibility
-        const elementLatest = draggableElementLatestTime
-          ? timestampToPixels(draggableElementLatestTime)
-          : segmentHeight * 1.5;
-
-        const timelineRect = timelineRef.current.getBoundingClientRect();
-        const timelineTopAbsolute = timelineRect.top;
-
-        const newElementPosition = Math.min(
-          elementEarliest,
-          Math.max(
-            elementLatest,
-            // current Y position
-            clientYPosition -
-              timelineTopAbsolute +
-              parentScrollTop -
-              initialClickAdjustment,
-          ),
-        );
-
-        if (
-          newElementPosition >= elementEarliest ||
-          newElementPosition <= elementLatest
-        ) {
-          return;
-        }
-
-        const start = Math.max(0, Math.floor(scrolled / segmentHeight));
-
-        const relativePosition = newElementPosition - scrolled;
-        const segmentIndex =
-          Math.floor(relativePosition / segmentHeight) + start + 1;
-
-        const targetSegmentTime = segments[segmentIndex];
-        if (targetSegmentTime === undefined) return;
-
-        const segmentStart = segmentIndex * segmentHeight - scrolled;
-
-        const offset = Math.min(segmentStart - relativePosition, segmentHeight);
-
-        if ((draggingAtTopEdge || draggingAtBottomEdge) && scrollEdgeSize) {
-          if (draggingAtTopEdge) {
-            const intensity = Math.max(
-              0,
-              (scrollEdgeSize - (clientYPosition - timelineTopAbsolute)) /
-                scrollEdgeSize,
-            );
-            timelineRef.current.scrollTop -= segmentHeight * intensity;
-          }
-
-          if (draggingAtBottomEdge) {
-            const intensity = Math.max(
-              0,
-              (clientYPosition -
-                timelineTopAbsolute -
-                (timelineRef.current.getBoundingClientRect().height -
-                  scrollEdgeSize)) /
-                scrollEdgeSize,
-            );
-            const newScrollTop = Math.min(
-              fullTimelineHeight - segmentHeight,
-              timelineRef.current.scrollTop + segmentHeight * intensity,
-            );
-            timelineRef.current.scrollTop = newScrollTop;
-          }
-        }
-
-        const setTime = alignSetTimeToSegment
-          ? targetSegmentTime
-          : targetSegmentTime + segmentDuration * (offset / segmentHeight);
-
-        updateDraggableElementPosition(
-          newElementPosition,
-          setTime,
-          false,
-          false,
-        );
-
-        if (setDraggableElementTime) {
-          const newTime =
-            targetSegmentTime + segmentDuration * (offset / segmentHeight);
-          const now = performance.now();
-
-          // don't commit on every animation frame, only commit it at a
-          // set interval to avoid React's nested update limit
-          if (now - lastDragTimeCommitRef.current >= DRAG_STATE_COMMIT_MS) {
-            lastDragTimeCommitRef.current = now;
-            pendingDragTimeRef.current = null;
-            setDraggableElementTime(newTime);
-          } else {
-            // Hold the newest value; handleMouseUp flushes it so the
-            // release still lands exactly where the handle was dropped.
-            pendingDragTimeRef.current = newTime;
-          }
-        }
-
-        if (draggingAtTopEdge || draggingAtBottomEdge) {
-          animationFrameId = requestAnimationFrame(handleScroll);
-        }
+    return () => {
+      if (dragRafRef.current !== null) {
+        cancelAnimationFrame(dragRafRef.current);
+        dragRafRef.current = null;
       }
     };
-
-    const startScroll = () => {
-      if (isDragging) {
-        handleScroll();
-      }
-    };
-
-    const stopScroll = () => {
-      if (animationFrameId !== null) {
-        cancelAnimationFrame(animationFrameId);
-      }
-    };
-
-    startScroll();
-
-    return stopScroll;
-    // we know that these deps are correct
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [
-    clientYPosition,
-    segmentDuration,
-    timelineStartAligned,
-    timelineDuration,
-    timelineRef,
-    draggingAtTopEdge,
-    draggingAtBottomEdge,
-    showDraggableElement,
-    segments,
-  ]);
+  }, []);
 
   useEffect(() => {
     if (
@@ -509,11 +506,9 @@ function useDraggableElement({
       timelineCollapsed &&
       segments.length > 0
     ) {
-      setFullTimelineHeight(
-        Math.min(
-          timelineRef.current.scrollHeight,
-          segmentsRef.current.scrollHeight,
-        ),
+      fullTimelineHeightRef.current = Math.min(
+        timelineRef.current.scrollHeight,
+        segmentsRef.current.scrollHeight,
       );
 
       const alignedSegmentTime = alignStartDateToTimeline(draggableElementTime);
@@ -546,12 +541,10 @@ function useDraggableElement({
 
   useEffect(() => {
     if (timelineRef.current && segments && segmentsRef.current) {
-      setScrollEdgeSize(timelineRef.current.clientHeight * 0.03);
-      setFullTimelineHeight(
-        Math.min(
-          timelineRef.current.scrollHeight,
-          segmentsRef.current.scrollHeight,
-        ),
+      scrollEdgeSizeRef.current = timelineRef.current.clientHeight * 0.03;
+      fullTimelineHeightRef.current = Math.min(
+        timelineRef.current.scrollHeight,
+        segmentsRef.current.scrollHeight,
       );
     }
   }, [timelineRef, segmentsRef, segments]);

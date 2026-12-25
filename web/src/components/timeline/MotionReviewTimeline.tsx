@@ -29,6 +29,7 @@ export type MotionReviewTimelineProps = {
   showHandlebar?: boolean;
   handlebarTime?: number;
   setHandlebarTime?: React.Dispatch<React.SetStateAction<number>>;
+  onHandlebarScrub?: (time: number) => void;
   onlyInitialHandlebarScroll?: boolean;
   motionOnly?: boolean;
   showMinimap?: boolean;
@@ -64,6 +65,7 @@ export function MotionReviewTimeline({
   showHandlebar = false,
   handlebarTime,
   setHandlebarTime,
+  onHandlebarScrub,
   onlyInitialHandlebarScroll = false,
   motionOnly = false,
   showMinimap = false,
@@ -226,6 +228,7 @@ export function MotionReviewTimeline({
       showExportHandles={showExportHandles}
       handlebarTime={handlebarTime}
       setHandlebarTime={setHandlebarTime}
+      onHandlebarScrub={onHandlebarScrub}
       exportStartTime={exportStartTime}
       exportEndTime={exportEndTime}
       setExportStartTime={setExportStartTime}
