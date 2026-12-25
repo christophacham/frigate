@@ -1,0 +1,462 @@
+# syntax=docker/dockerfile:1.6
+# Lean self-contained NVIDIA CUDA / TensorRT image for our Frigate fork.
+# Targets >= 10x smaller footprint than the 15.5 GB (4.78 GB compressed)
+# upstream dev-tensorrt image without losing CUDA inference, CUDA NVDEC/NVENC
+# video pipelines, or camera functionality.
+
+ARG NODE_IMAGE=node:24-trixie-slim
+ARG GO_IMAGE=golang:1.26-trixie
+ARG DEBIAN_BASE=debian:12
+ARG DEBIAN_SLIM=debian:12-slim
+ARG TARGETARCH=amd64
+
+# Target NVIDIA SM architectures retained in CUDA/cuBLAS/cuDNN/ORT fatbins.
+# Default targets Turing (sm_75: GTX 16xx / RTX 20xx) for >11x size reduction.
+# Override for other or multiple generations, e.g.:
+#   --build-arg CUDA_ARCHS=75,86,89 --build-arg CUBLAS_VERSION=12.4.5.8
+ARG CUDA_ARCHS=75
+ARG CUBLAS_VERSION=12.0.1.189
+ARG CUDNN_VERSION=9.1.0.70
+ARG CUDA_RUNTIME_VERSION=12.8.90
+ARG ORT_GPU_VERSION=1.24.4
+
+# ---------------------------------------------------------------------------
+# Stage 1: Web UI build
+# ---------------------------------------------------------------------------
+FROM --platform=${BUILDPLATFORM} ${NODE_IMAGE} AS web-build
+
+WORKDIR /work
+COPY web/package.json web/package-lock.json ./
+COPY web/patches ./patches
+RUN npm ci --no-audit --no-fund
+
+COPY web/ ./
+ARG GIT_COMMIT_HASH=local
+RUN printf 'VITE_GIT_COMMIT_HASH=%s\n' "${GIT_COMMIT_HASH}" > .env \
+    && npm run build \
+    && mv dist/BASE_PATH/monacoeditorwork/* dist/assets/ \
+    && rm -rf dist/BASE_PATH
+
+# ---------------------------------------------------------------------------
+# Stage 1b: GOP-burst-patched go2rtc v1.10.0
+# ---------------------------------------------------------------------------
+FROM ${GO_IMAGE} AS go2rtc-build
+ARG TARGETARCH
+ARG GO2RTC_COMMIT=e220416fd477324be6d4e85491b1b2903a8bf4ee
+ARG GO2RTC_SHA256=6b9446b8e600b8da7567a5ac03f754f83b994d83b2bb57e042d6938cc2bebb8b
+
+WORKDIR /src
+COPY docker/fork/go2rtc-gop-burst.patch /tmp/go2rtc-gop-burst.patch
+RUN apt-get -qq update \
+    && apt-get -qq install -y --no-install-recommends patch ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && curl -fsSL "https://github.com/AlexxIT/go2rtc/archive/${GO2RTC_COMMIT}.tar.gz" -o /tmp/go2rtc.tar.gz \
+    && echo "${GO2RTC_SHA256}  /tmp/go2rtc.tar.gz" | sha256sum -c - \
+    && tar -xzf /tmp/go2rtc.tar.gz --strip-components=1 -C /src \
+    && rm -f /tmp/go2rtc.tar.gz \
+    && sed -i 's/\r$//' /tmp/go2rtc-gop-burst.patch \
+    && patch -p1 < /tmp/go2rtc-gop-burst.patch \
+    && go test ./pkg/core/... ./pkg/webrtc/... ./internal/streams/... \
+    && CGO_ENABLED=0 GOOS=linux GOARCH="${TARGETARCH:-amd64}" \
+       go build -trimpath -ldflags="-s -w" -o /out/go2rtc .
+
+# ---------------------------------------------------------------------------
+# Stage 2: ICU-free libxml2 2.9.14 (avoids pulling 35 MB of libicu*)
+# ---------------------------------------------------------------------------
+FROM ${DEBIAN_SLIM} AS libxml2
+ARG DEBIAN_FRONTEND=noninteractive
+
+RUN --mount=type=bind,source=docker/fork/build_libxml2.sh,target=/deps/build_libxml2.sh \
+    sed 's/\r$//' /deps/build_libxml2.sh > /tmp/build_libxml2.sh \
+    && chmod +x /tmp/build_libxml2.sh \
+    && /tmp/build_libxml2.sh
+
+# ---------------------------------------------------------------------------
+# Stage 3: Custom Nginx with nginx-vod-module (linked against ICU-free libxml2)
+# ---------------------------------------------------------------------------
+FROM ${DEBIAN_BASE} AS nginx
+ARG DEBIAN_FRONTEND=noninteractive
+ENV CCACHE_DIR=/root/.ccache
+ENV CCACHE_MAXSIZE=2G
+
+COPY --from=libxml2 /usr/local/ /usr/local/
+RUN --mount=type=bind,source=docker/main/build_nginx.sh,target=/deps/build_nginx.sh \
+    --mount=type=cache,target=/root/.ccache \
+    sed 's/\r$//' /deps/build_nginx.sh > /tmp/build_nginx.sh \
+    && sed -i 's|--with-cc-opt="|--with-ld-opt="-L/usr/local/lib -Wl,-rpath,/usr/local/lib" --with-cc-opt="-I/usr/local/include/libxml2 |' /tmp/build_nginx.sh \
+    && chmod +x /tmp/build_nginx.sh \
+    && /tmp/build_nginx.sh \
+    && strip --strip-unneeded /usr/local/nginx/sbin/nginx || true
+
+# ---------------------------------------------------------------------------
+# Stage 4: sqlite-vec loadable extension
+# ---------------------------------------------------------------------------
+FROM ${DEBIAN_SLIM} AS sqlite-vec
+ARG DEBIAN_FRONTEND=noninteractive
+RUN apt-get -qq update \
+    && apt-get -qq install -y --no-install-recommends ca-certificates wget unzip xz-utils \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN --mount=type=bind,source=docker/main/build_sqlite_vec.sh,target=/deps/build_sqlite_vec.sh \
+    --mount=type=cache,target=/root/.ccache \
+    sed 's/\r$//' /deps/build_sqlite_vec.sh > /tmp/build_sqlite_vec.sh \
+    && chmod +x /tmp/build_sqlite_vec.sh \
+    && /tmp/build_sqlite_vec.sh \
+    && strip --strip-unneeded /usr/local/lib/vec0.so || true
+
+# ---------------------------------------------------------------------------
+# Stage 5: Lean shared-library FFmpeg 8.1.4 with CUDA/NVDEC/NVENC/scale_cuda
+# ---------------------------------------------------------------------------
+FROM ${DEBIAN_SLIM} AS ffmpeg
+ARG DEBIAN_FRONTEND=noninteractive
+
+COPY --from=libxml2 /usr/local/ /usr/local/
+RUN --mount=type=bind,source=docker/fork/build_ffmpeg.sh,target=/deps/build_ffmpeg.sh \
+    sed 's/\r$//' /deps/build_ffmpeg.sh > /tmp/build_ffmpeg.sh \
+    && chmod +x /tmp/build_ffmpeg.sh \
+    && /tmp/build_ffmpeg.sh
+
+# ---------------------------------------------------------------------------
+# Stage 6: Minimal headless OpenCV 4.14.0 (core + face contrib, linked to shared FFmpeg)
+# ---------------------------------------------------------------------------
+FROM ${DEBIAN_SLIM} AS opencv
+ARG DEBIAN_FRONTEND=noninteractive
+
+COPY --from=libxml2 /usr/local/ /usr/local/
+COPY --from=ffmpeg /usr/lib/ffmpeg/8.0 /usr/lib/ffmpeg/8.0
+RUN --mount=type=bind,source=docker/fork/build_opencv.sh,target=/deps/build_opencv.sh \
+    sed 's/\r$//' /deps/build_opencv.sh > /tmp/build_opencv.sh \
+    && chmod +x /tmp/build_opencv.sh \
+    && /tmp/build_opencv.sh
+
+# ---------------------------------------------------------------------------
+# Stage 7: Prebuilt binaries (UPX-packed Go tools), s6-overlay, and TFLite models
+# ---------------------------------------------------------------------------
+FROM ${DEBIAN_SLIM} AS assets
+ARG DEBIAN_FRONTEND=noninteractive
+ARG TARGETARCH
+
+RUN apt-get -qq update \
+    && apt-get -qq install -y --no-install-recommends ca-certificates curl wget xz-utils \
+    && rm -rf /var/lib/apt/lists/* \
+    && curl -fsSL "https://github.com/upx/upx/releases/download/v4.2.4/upx-4.2.4-${TARGETARCH}_linux.tar.xz" \
+        | tar -xJ --strip-components=1 -C /usr/local/bin "upx-4.2.4-${TARGETARCH}_linux/upx" \
+    && chmod 755 /usr/local/bin/upx
+
+WORKDIR /rootfs
+RUN --mount=type=bind,source=docker/main/install_tempio.sh,target=/deps/install_tempio.sh \
+    --mount=type=bind,source=docker/main/install_s6_overlay.sh,target=/deps/install_s6_overlay.sh \
+    for s in install_tempio.sh install_s6_overlay.sh; do \
+        sed 's/\r$//' "/deps/${s}" > "/tmp/${s}"; \
+        chmod +x "/tmp/${s}"; \
+        "/tmp/${s}"; \
+    done
+
+COPY --from=go2rtc-build /out/go2rtc /rootfs/usr/local/go2rtc/bin/go2rtc
+
+RUN mkdir -p /rootfs/usr/local/bin \
+    && chmod 755 /rootfs/usr/local/go2rtc/bin/go2rtc \
+    && curl -fsSL "https://github.com/mikefarah/yq/releases/download/v4.48.2/yq_linux_${TARGETARCH}" \
+        -o /rootfs/usr/local/bin/yq \
+    && chmod 755 /rootfs/usr/local/bin/yq \
+    && upx --best -q /rootfs/usr/local/go2rtc/bin/go2rtc /rootfs/usr/local/bin/yq /rootfs/usr/local/tempio/bin/tempio \
+    && wget -qO /rootfs/cpu_model.tflite \
+        https://github.com/google-coral/test_data/raw/release-frogfish/ssdlite_mobiledet_coco_qat_postprocess.tflite \
+    && wget -qO - https://www.kaggle.com/api/v1/models/google/yamnet/tfLite/classification-tflite/1/download \
+        | tar -xz -C /rootfs && mv /rootfs/1.tflite /rootfs/cpu_audio_model.tflite
+
+COPY labelmap.txt /rootfs/labelmap.txt
+COPY audio-labelmap.txt /rootfs/audio-labelmap.txt
+RUN chmod -R a+rX /rootfs
+
+# ---------------------------------------------------------------------------
+# Stage 8: Lean Python dependencies + pruned CUDA / cuBLAS / cuDNN / ORT-GPU
+# ---------------------------------------------------------------------------
+FROM ${DEBIAN_SLIM} AS python-deps
+ARG DEBIAN_FRONTEND=noninteractive
+ARG PIP_BREAK_SYSTEM_PACKAGES=1
+ARG CUDA_ARCHS
+ARG CUBLAS_VERSION
+ARG CUDNN_VERSION
+ARG CUDA_RUNTIME_VERSION
+ARG ORT_GPU_VERSION
+
+RUN apt-get -qq update \
+    && apt-get -qq install -y --no-install-recommends \
+        ca-certificates \
+        curl \
+        wget \
+        unzip \
+        git \
+        gcc \
+        g++ \
+        make \
+        binutils \
+        pkg-config \
+        tclsh \
+        python3.11 \
+        python3.11-dev \
+        libsqlite3-dev \
+        libjpeg62-turbo-dev \
+        libpng-dev \
+        libwebp-dev \
+        zlib1g-dev \
+    && rm -rf /var/lib/apt/lists/* \
+    && update-alternatives --install /usr/bin/python3 python3 /usr/bin/python3.11 1
+
+RUN wget -q https://bootstrap.pypa.io/get-pip.py -O /tmp/get-pip.py \
+    && sed -i 's/args.append("setuptools")/args.append("setuptools==77.0.3")/' /tmp/get-pip.py \
+    && python3 /tmp/get-pip.py "pip" \
+    && rm -f /tmp/get-pip.py
+
+# Build pysqlite3 from source (bundled SQLite 3.46.1)
+WORKDIR /tmp/pysqlite-build
+RUN --mount=type=bind,source=docker/main/build_pysqlite3.sh,target=/deps/build_pysqlite3.sh \
+    mkdir -p /wheels \
+    && sed 's/\r$//' /deps/build_pysqlite3.sh > /tmp/build_pysqlite3.sh \
+    && chmod +x /tmp/build_pysqlite3.sh \
+    && /tmp/build_pysqlite3.sh \
+    && pip3 install --no-cache-dir /wheels/*.whl \
+    && rm -rf /tmp/pysqlite-build /wheels
+
+# Build numpy without 36 MB bundled OpenBLAS (ML inference runs on CUDA ORT/TFLite)
+# and pillow linked to system libjpeg/libpng/libwebp (avoids 15 MB pillow.libs)
+RUN pip3 install --no-cache-dir --no-binary numpy \
+        -Csetup-args=-Dblas=none -Csetup-args=-Dlapack=none -Csetup-args=-Dallow-noblas=true \
+        "numpy==1.26.4" \
+    && pip3 install --no-cache-dir --no-binary pillow "pillow==11.*"
+
+# Install remaining core Frigate Python deps
+COPY docker/fork/requirements-slim.txt /tmp/requirements-slim.txt
+RUN sed -i 's/\r$//' /tmp/requirements-slim.txt \
+    && pip3 install --no-cache-dir -r /tmp/requirements-slim.txt \
+    && test ! -d /usr/local/lib/python3.11/dist-packages/numpy.libs \
+    && test ! -d /usr/local/lib/python3.11/dist-packages/pillow.libs
+
+# Install norfair without 143 MB scipy / filterpy and add pure-NumPy cdist fallback
+RUN <<'EOF'
+set -eux
+pip3 install --no-cache-dir --no-deps norfair==2.3.0
+python3 - <<'PY'
+from pathlib import Path
+
+sp = Path("/usr/local/lib/python3.11/dist-packages/norfair")
+dp = sp / "distances.py"
+txt = dp.read_text()
+replacement = """try:
+    from scipy.spatial.distance import cdist
+except ModuleNotFoundError:
+    def cdist(xa, xb, metric="euclidean", **kwargs):
+        xa = np.asarray(xa, dtype=np.float64)
+        xb = np.asarray(xb, dtype=np.float64)
+        if metric == "euclidean":
+            return np.linalg.norm(xa[:, None, :] - xb[None, :, :], axis=-1)
+        if metric == "sqeuclidean":
+            diff = xa[:, None, :] - xb[None, :, :]
+            return np.sum(diff * diff, axis=-1)
+        if metric == "cityblock":
+            return np.sum(np.abs(xa[:, None, :] - xb[None, :, :]), axis=-1)
+        if metric == "cosine":
+            na = np.linalg.norm(xa, axis=-1, keepdims=True)
+            nb = np.linalg.norm(xb, axis=-1, keepdims=True)
+            return 1.0 - (xa @ xb.T) / np.maximum(na @ nb.T, 1e-12)
+        raise NotImplementedError(f"Metric {metric!r} requires scipy")"""
+assert "from scipy.spatial.distance import cdist" in txt
+dp.write_text(txt.replace("from scipy.spatial.distance import cdist", replacement, 1))
+
+fp = sp / "filter.py"
+ftxt = fp.read_text()
+frepl = """try:
+    from filterpy.kalman import KalmanFilter
+except ModuleNotFoundError:
+    KalmanFilter = object"""
+assert "from filterpy.kalman import KalmanFilter" in ftxt
+fp.write_text(ftxt.replace("from filterpy.kalman import KalmanFilter", frepl, 1))
+PY
+EOF
+
+# Install ONNX Runtime GPU + minimal NVIDIA runtime wheels (no cusolver, nccl,
+# cusparse, cufft, curand, nvcc, nvrtc, cupti, nvjitlink, or sympy)
+RUN pip3 install --no-cache-dir --no-deps \
+        --extra-index-url https://pypi.nvidia.com \
+        "onnxruntime-gpu==${ORT_GPU_VERSION}" \
+        "nvidia-cuda-runtime-cu12==${CUDA_RUNTIME_VERSION}" \
+        "nvidia-cublas-cu12==${CUBLAS_VERSION}" \
+        "nvidia-cudnn-cu12==${CUDNN_VERSION}"
+
+# Build tiny 28 KB libcufft.so.11 + libcurand.so.10 ABI shims for ORT DT_NEEDED
+RUN --mount=type=bind,source=docker/fork/build_cuda_stubs.sh,target=/deps/build_cuda_stubs.sh \
+    sed 's/\r$//' /deps/build_cuda_stubs.sh > /tmp/build_cuda_stubs.sh \
+    && chmod +x /tmp/build_cuda_stubs.sh \
+    && /tmp/build_cuda_stubs.sh /cuda-stubs/usr/local/lib
+
+# Remove unused NVIDIA/ORT libraries and headers, then compact .nv_fatbin sections
+RUN --mount=type=bind,source=docker/fork/prune_cuda_fatbins.py,target=/deps/prune_cuda_fatbins.py \
+    set -eux; \
+    SP="/usr/local/lib/python3.11/dist-packages"; \
+    rm -rf \
+        "${SP}/nvidia/cudnn/lib/libcudnn_adv.so"* \
+        "${SP}/nvidia/cublas/lib/libnvblas.so"* \
+        "${SP}/nvidia"/*/include \
+        "${SP}/onnxruntime/capi/libonnxruntime.so"* \
+        "${SP}/onnxruntime/capi/libonnxruntime_providers_tensorrt.so"; \
+    python3 /deps/prune_cuda_fatbins.py --archs "${CUDA_ARCHS}" \
+        "${SP}/nvidia/cublas/lib/libcublasLt.so.12" \
+        "${SP}/nvidia/cublas/lib/libcublas.so.12" \
+        "${SP}/nvidia/cudnn/lib/libcudnn_engines_precompiled.so.9" \
+        "${SP}/nvidia/cudnn/lib/libcudnn_ops.so.9" \
+        "${SP}/onnxruntime/capi/libonnxruntime_providers_cuda.so"
+
+# Strip non-CUDA native extensions, drop unused packaging/test/lexer/bytecode bloat
+RUN set -eux; \
+    SP="/usr/local/lib/python3.11/dist-packages"; \
+    rm -rf \
+        "${SP}"/pip "${SP}"/pip-*.dist-info \
+        "${SP}"/setuptools "${SP}"/setuptools-*.dist-info \
+        "${SP}"/wheel "${SP}"/wheel-*.dist-info \
+        "${SP}"/_distutils_hack "${SP}"/pkg_resources \
+        "${SP}"/distutils-precedence.pth \
+        "${SP}"/numpy/f2py "${SP}"/numpy/testing "${SP}"/numpy/core/include "${SP}"/numpy/core/lib \
+        "${SP}"/numpy/doc "${SP}"/numpy/distutils \
+        "${SP}"/onnxruntime/quantization "${SP}"/onnxruntime/transformers "${SP}"/onnxruntime/tools; \
+    if [ -d "${SP}/pygments/lexers" ]; then \
+        find "${SP}/pygments/lexers" -mindepth 1 -maxdepth 1 \
+            ! -name '__init__.py' ! -name '_mapping.py' ! -name 'python.py' ! -name 'special.py' \
+            -exec rm -rf {} +; \
+    fi; \
+    find "${SP}" -type d \( -name tests -o -name test -o -name __pycache__ \) -prune -exec rm -rf {} +; \
+    find "${SP}" -type f \( -name '*.a' -o -name '*.pxd' -o -name '*.pyx' \) -delete; \
+    find "${SP}" -path "${SP}/nvidia/*" -prune -o -name "libonnxruntime_providers_cuda.so" -prune \
+        -o -name '*.so*' -type f -exec strip --strip-unneeded {} + 2>/dev/null || true; \
+    rm -f /usr/local/bin/pip* /usr/local/bin/wheel* /usr/local/bin/f2py*
+
+# ---------------------------------------------------------------------------
+# Stage 9: Normalize rootfs permissions and line endings (Windows-safe)
+# ---------------------------------------------------------------------------
+FROM ${DEBIAN_SLIM} AS rootfs-prep
+COPY docker/main/rootfs/ /rootfs/
+COPY docker/tensorrt/detector/rootfs/etc/ld.so.conf.d/ /rootfs/etc/ld.so.conf.d/
+RUN find /rootfs -type f -exec sed -i 's/\r$//' {} + \
+    && find /rootfs/etc/s6-overlay/s6-rc.d -type f \( -name 'run' -o -name 'finish' -o -name 'check' \) -exec chmod 755 {} + \
+    && chmod 755 /rootfs/usr/local/bin/*
+
+# ---------------------------------------------------------------------------
+# Stage 10: Final lean TensorRT/CUDA runtime image
+# ---------------------------------------------------------------------------
+FROM ${DEBIAN_SLIM} AS frigate-tensorrt
+
+LABEL org.opencontainers.image.source="https://github.com/christophacham/frigate"
+
+ARG DEBIAN_FRONTEND=noninteractive
+ARG FRIGATE_VERSION=0.19.0-fork
+
+ENV NVIDIA_VISIBLE_DEVICES=all
+ENV NVIDIA_DRIVER_CAPABILITIES="compute,video,utility"
+ENV TOKENIZERS_PARALLELISM=true
+ENV TRANSFORMERS_NO_ADVISORY_WARNINGS=1
+ENV OPENCV_FFMPEG_LOGLEVEL=8
+ENV PYTHONWARNINGS="ignore:::numpy.core.getlimits"
+ENV PYTHONDONTWRITEBYTECODE=1
+ENV HAILORT_LOGGER_PATH=NONE
+ENV ORT_DISABLE_TELEMETRY=1
+ENV TF_CPP_MIN_LOG_LEVEL=3
+ENV TF_CPP_MIN_VLOG_LEVEL=3
+ENV TF_ENABLE_ONEDNN_OPTS=0
+ENV AUTOGRAPH_VERBOSITY=0
+ENV GLOG_minloglevel=3
+ENV GLOG_logtostderr=0
+ENV DEFAULT_FFMPEG_VERSION="8.0"
+ENV INCLUDED_FFMPEG_VERSIONS="8.0"
+ENV FRIGATE_IMAGE_VARIANT=tensorrt
+ENV PATH="/usr/local/go2rtc/bin:/usr/local/tempio/bin:/usr/local/nginx/sbin:${PATH}"
+ENV S6_LOGGING_SCRIPT="T 1 n0 s10000000 T"
+ENV S6_CMD_WAIT_FOR_SERVICES_MAXTIME=0
+ENV S6_READ_ONLY_ROOT=1
+
+# Minimal runtime system packages only (no Intel/AMD/Mesa/Vulkan/Coral/LLVM/ICU/glib)
+RUN apt-get -qq update \
+    && apt-get -qq install -y --no-install-recommends \
+        ca-certificates \
+        curl \
+        jq \
+        acl \
+        procps \
+        openssl \
+        tzdata \
+        python3.11 \
+        libgomp1 \
+        libpcre2-8-0 \
+        libx264-164 \
+        libopus0 \
+        libmp3lame0 \
+        libdav1d6 \
+        libwebp7 \
+        libwebpmux3 \
+        libwebpdemux2 \
+        libjpeg62-turbo \
+        libpng16-16 \
+    && update-alternatives --install /usr/bin/python3 python3 /usr/bin/python3.11 1 \
+    && apt-get clean autoclean -y \
+    && rm -rf \
+        /var/lib/apt/lists/* \
+        /var/cache/apt/* \
+        /usr/share/doc/* \
+        /usr/share/man/* \
+        /usr/share/info/* \
+        /usr/share/locale/* \
+        /usr/share/i18n/* \
+        /usr/lib/python3.11/test \
+        /usr/lib/python3.11/unittest/test \
+        /usr/lib/python3.11/idlelib \
+        /usr/lib/python3.11/tkinter \
+        /usr/lib/python3.11/turtle* \
+        /usr/lib/python3.11/pydoc_data \
+        /usr/lib/python3.11/ensurepip \
+        /usr/lib/python3.11/distutils/tests \
+    && find /usr/lib/python3.11 -type d -name __pycache__ -prune -exec rm -rf {} +
+
+# Match upstream runtime users and groups
+RUN groupadd -o --gid 1000 frigate \
+    && useradd -o --uid 1000 --gid frigate --no-create-home --shell /usr/sbin/nologin frigate \
+    && groupadd --system go2rtc \
+    && useradd --system --gid go2rtc --no-create-home --shell /usr/sbin/nologin go2rtc \
+    && groupadd --system frigate-data \
+    && usermod -aG frigate-data frigate \
+    && usermod -aG frigate-data go2rtc \
+    && for grp in video render plugdev audio; do \
+         if getent group "$grp" >/dev/null; then \
+           usermod -aG "$grp" frigate && usermod -aG "$grp" go2rtc; \
+         fi; \
+       done
+
+# Copy compiled runtimes and assets cleanly (zero deleted weight in lower layers)
+COPY --from=libxml2 /libxml2-runtime/ /
+COPY --from=nginx /usr/local/nginx/ /usr/local/nginx/
+COPY --from=sqlite-vec /usr/local/lib/vec0.so /usr/local/lib/vec0.so
+COPY --from=ffmpeg /ffmpeg-runtime/ /
+COPY --from=assets /rootfs/ /
+COPY --from=python-deps /usr/local/lib/python3.11/dist-packages/ /usr/local/lib/python3.11/dist-packages/
+COPY --from=python-deps /usr/local/bin/ /usr/local/bin/
+COPY --from=python-deps /cuda-stubs/ /
+COPY --from=opencv /opencv-out/ /
+COPY --from=rootfs-prep /rootfs/ /
+
+WORKDIR /opt/frigate/
+COPY --from=web-build /work/dist/ /opt/frigate/web/
+COPY migrations/ /opt/frigate/migrations/
+COPY frigate/ /opt/frigate/frigate/
+
+RUN printf 'VERSION = "%s"\n' "${FRIGATE_VERSION}" > /opt/frigate/frigate/version.py \
+    && python3 -m compileall -q -j0 /opt/frigate/frigate \
+    && ldconfig \
+    && ! ldd /usr/local/nginx/sbin/nginx /usr/lib/ffmpeg/8.0/bin/ffmpeg /usr/lib/ffmpeg/8.0/lib/libav*.so | grep -iE 'not found|libicu'
+
+EXPOSE 5000
+EXPOSE 8554
+EXPOSE 8555/tcp 8555/udp
+
+ENTRYPOINT ["/init"]
+CMD []
+
+HEALTHCHECK --start-period=300s --start-interval=5s --interval=15s --timeout=5s --retries=3 \
+    CMD test -f /dev/shm/.frigate-is-stopping && exit 0; curl --fail --silent --show-error http://127.0.0.1:5000/api/version || exit 1
