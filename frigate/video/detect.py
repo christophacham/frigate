@@ -117,30 +117,36 @@ class CameraTracker(FrigateProcess):
         # create communication for region grid updates
         requestor = InterProcessRequestor()
 
-        process_frames(
-            requestor,
-            frame_queue,
-            frame_shape,
-            self.model_config,
-            self.config,
-            frame_manager,
-            motion_detector,
-            object_detector,
-            object_tracker,
-            self.detected_objects_queue,
-            self.camera_metrics,
-            self.stop_event,
-            self.ptz_metrics,
-            self.region_grid,
-        )
+        try:
+            process_frames(
+                requestor,
+                frame_queue,
+                frame_shape,
+                self.model_config,
+                self.config,
+                frame_manager,
+                motion_detector,
+                object_detector,
+                object_tracker,
+                self.detected_objects_queue,
+                self.camera_metrics,
+                self.stop_event,
+                self.ptz_metrics,
+                self.region_grid,
+            )
+        finally:
+            # Close cached SHM mappings without unlinking them: CameraMaintainer
+            # owns the camera's frame ring and CameraCapture may still be using it.
+            # Cap drain iterations because a live capture process can keep pushing.
+            logger.info("%s: emptying frame queue", self.config.name)
+            for _ in range(8):
+                try:
+                    frame_queue.get(False)
+                except (queue.Empty, EOFError, OSError):
+                    break
 
-        # empty the frame queue
-        logger.info(f"{self.config.name}: emptying frame queue")
-        while not frame_queue.empty():
-            (frame_name, _) = frame_queue.get(False)
-            frame_manager.delete(frame_name)
-
-        logger.info(f"{self.config.name}: exiting subprocess")
+            frame_manager.close_camera(self.config.name)
+            logger.info("%s: exiting subprocess", self.config.name)
 
 
 def detect(

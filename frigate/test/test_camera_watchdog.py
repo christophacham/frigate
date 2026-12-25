@@ -444,3 +444,132 @@ class TestCameraWatchdogSharedDetectRecord(unittest.TestCase):
             watchdog.run()
 
         watchdog.reset_capture_thread.assert_not_called()
+
+
+class TestCameraWatchdogResilienceAndCleanup(unittest.TestCase):
+    def test_capture_runner_reuses_frame_manager_and_avoids_mp_value(self):
+        from frigate.video.ffmpeg import CameraCaptureRunner, _FrameTimestamp
+
+        watchdog = build_watchdog()
+        fake_proc = MagicMock()
+        fake_proc.pid = 4321
+
+        with (
+            patch(
+                "frigate.video.ffmpeg.start_or_restart_ffmpeg", return_value=fake_proc
+            ),
+            patch.object(CameraCaptureRunner, "start"),
+        ):
+            watchdog.start_ffmpeg_detect()
+            first_runner = watchdog.capture_thread
+            watchdog.start_ffmpeg_detect()
+            second_runner = watchdog.capture_thread
+
+        self.assertIsInstance(first_runner.current_frame, _FrameTimestamp)
+        self.assertIsInstance(second_runner.current_frame, _FrameTimestamp)
+        self.assertIs(first_runner.frame_manager, watchdog.frame_manager)
+        self.assertIs(second_runner.frame_manager, watchdog.frame_manager)
+
+    def test_reset_closes_old_stdout_and_terminates_live_ffmpeg_when_thread_exited(
+        self,
+    ):
+        watchdog = build_watchdog()
+        old_proc = MagicMock()
+        old_proc.pid = 4322
+        old_proc.poll.return_value = None
+        watchdog.ffmpeg_detect_process = old_proc
+        watchdog.capture_thread = MagicMock()
+        watchdog.capture_thread.is_alive.return_value = False
+        watchdog.start_ffmpeg_detect = MagicMock()
+
+        watchdog.reset_capture_thread(terminate=False)
+
+        old_proc.terminate.assert_called_once()
+        old_proc.wait.assert_called_once_with(timeout=30)
+        old_proc.stdout.close.assert_called_once()
+
+    def test_unhandled_watchdog_error_cleans_up_and_records_exception(self):
+        watchdog = build_watchdog()
+        watchdog.heartbeat = MagicMock()
+        watchdog.stop_all_ffmpeg = MagicMock()
+        watchdog.frame_manager = MagicMock()
+
+        with patch.object(
+            watchdog, "_update_enabled_state", side_effect=RuntimeError("boom")
+        ):
+            watchdog.run()
+
+        self.assertIsInstance(watchdog.exception, RuntimeError)
+        watchdog.stop_all_ffmpeg.assert_called_once()
+        watchdog.logpipe.close.assert_called_once()
+        watchdog.config_subscriber.stop.assert_called_once()
+        watchdog.segment_subscriber.stop.assert_called_once()
+        watchdog.requestor.stop.assert_called_once()
+        watchdog.frame_manager.close_camera.assert_called_once_with("front_door")
+        self.assertGreater(watchdog.heartbeat.value, 0.0)
+
+    def test_camera_capture_raises_on_premature_watchdog_exit(self):
+        from frigate.video.ffmpeg import CameraCapture
+
+        config = build_watchdog().config
+        stop_event = MagicMock()
+        stop_event.is_set.return_value = False
+        metrics = MagicMock()
+        capture = CameraCapture(config, 1, metrics, stop_event)
+
+        fake_watchdog = MagicMock()
+        fake_watchdog.exception = None
+
+        with (
+            patch.object(capture, "pre_run_setup"),
+            patch("frigate.video.ffmpeg.CameraWatchdog", return_value=fake_watchdog),
+        ):
+            with self.assertRaises(RuntimeError):
+                capture.run()
+
+        fake_watchdog.exception = ValueError("crash")
+        with (
+            patch.object(capture, "pre_run_setup"),
+            patch("frigate.video.ffmpeg.CameraWatchdog", return_value=fake_watchdog),
+        ):
+            with self.assertRaises(ValueError):
+                capture.run()
+
+    def test_capture_frames_exits_cleanly_when_shm_unavailable(self):
+        from frigate.video.ffmpeg import _FrameTimestamp, capture_frames
+
+        frame_manager = MagicMock()
+        frame_manager.frame_times.return_value = None
+        stop_event = MagicMock()
+        stop_event.is_set.return_value = False
+        config = build_watchdog().config
+
+        capture_frames(
+            MagicMock(),
+            config,
+            2,
+            0,
+            (2, 2),
+            frame_manager,
+            MagicMock(),
+            _FrameTimestamp(),
+            _FrameTimestamp(),
+            _FrameTimestamp(),
+            stop_event,
+        )
+        frame_manager.write.assert_not_called()
+
+    def test_stranded_capture_threads_escalate_for_process_recycle(self):
+        from frigate.video.ffmpeg import MAX_STRANDED_CAPTURE_THREADS
+
+        watchdog = build_watchdog()
+        watchdog.ffmpeg_detect_process = MagicMock()
+        watchdog.capture_thread = MagicMock()
+        watchdog.capture_thread.is_alive.return_value = True
+        watchdog.start_ffmpeg_detect = MagicMock()
+
+        for _ in range(MAX_STRANDED_CAPTURE_THREADS - 1):
+            watchdog.reset_capture_thread(terminate=False)
+
+        with self.assertRaises(RuntimeError):
+            watchdog.reset_capture_thread(terminate=False)

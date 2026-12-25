@@ -83,7 +83,7 @@ jobs:
 
       - name: Verify nginx config, mypy, and backend unit tests inside image
         run: |
-          docker run --rm --entrypoint "" \
+          docker run --rm --shm-size=256m --entrypoint "" \
             -v "${{ github.workspace }}/docker/main/requirements-dev.txt:/tmp/requirements-dev.txt:ro" \
             "${{ steps.meta.outputs.image }}:test-local" sh -c '
             set -e
@@ -94,7 +94,7 @@ jobs:
             cd /opt/frigate
             pip3 install --no-cache-dir -q --break-system-packages -r /tmp/requirements-dev.txt
             python3 -u -m mypy --config-file frigate/mypy.ini frigate
-            python3 -u -m unittest frigate.test.http_api.test_http_media frigate.test.http_api.test_http_preview_frames frigate.test.test_recording_coverage
+            python3 -u -m unittest frigate.test.http_api.test_http_media frigate.test.http_api.test_http_preview_frames frigate.test.test_recording_coverage frigate.test.test_camera_maintainer frigate.test.test_camera_watchdog frigate.test.test_wall_clock_step
           '
 
       - name: Log in to GHCR
