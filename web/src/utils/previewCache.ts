@@ -14,9 +14,12 @@
 const MAX_BLOB_ENTRIES = 8;
 const MAX_BITMAP_ENTRIES = 160;
 const MAX_FRAME_IMAGE_ENTRIES = 240;
+const MAX_FRAME_BLOB_ENTRIES = 1800;
+const MAX_FRAME_BITMAP_ENTRIES = 240;
 const PREFETCH_CONCURRENCY = 6;
 const OVERVIEW_STRIDE_MAX_FRAMES = 48;
 const WINDOW_PREFETCH_RADIUS = 6;
+const FRAME_PACK_MAGIC = [0x46, 0x50, 0x4b, 0x31]; // "FPK1"
 
 export class PreviewBlobCache {
   private readonly urls = new Map<string, string>();
@@ -273,6 +276,15 @@ export function findNearestFrameIndex(
 
 export class PreviewFrameImageCache {
   private readonly loaded = new Map<string, HTMLImageElement>();
+  private readonly blobs = new Map<string, Blob>();
+  private readonly bitmaps = new Map<string, ImageBitmap>();
+  private readonly inflightBitmaps = new Map<
+    string,
+    Promise<ImageBitmap | null>
+  >();
+  private readonly inflightPacks = new Map<string, Promise<boolean>>();
+  private readonly loadedPacks = new Set<string>();
+  private readonly packedHighWater = new Map<string, number>();
   private readonly failed = new Set<string>();
   private readonly inflight = new Map<
     string,
@@ -285,14 +297,20 @@ export class PreviewFrameImageCache {
   }> = [];
   private activeLoads = 0;
   private readonly maxEntries: number;
+  private readonly maxBlobEntries: number;
+  private readonly maxBitmapEntries: number;
   private readonly concurrency: number;
 
   constructor(
     maxEntries: number = MAX_FRAME_IMAGE_ENTRIES,
     concurrency: number = PREFETCH_CONCURRENCY,
+    maxBlobEntries: number = MAX_FRAME_BLOB_ENTRIES,
+    maxBitmapEntries: number = MAX_FRAME_BITMAP_ENTRIES,
   ) {
     this.maxEntries = maxEntries;
     this.concurrency = concurrency;
+    this.maxBlobEntries = maxBlobEntries;
+    this.maxBitmapEntries = maxBitmapEntries;
   }
 
   get(url: string): HTMLImageElement | undefined {
@@ -303,6 +321,252 @@ export class PreviewFrameImageCache {
     this.loaded.delete(url);
     this.loaded.set(url, img);
     return img;
+  }
+
+  hasBlob(url: string): boolean {
+    return this.blobs.has(url);
+  }
+
+  getBitmap(url: string): ImageBitmap | undefined {
+    const bitmap = this.bitmaps.get(url);
+    if (!bitmap) {
+      return undefined;
+    }
+    this.bitmaps.delete(url);
+    this.bitmaps.set(url, bitmap);
+    return bitmap;
+  }
+
+  decodeBitmap(url: string): Promise<ImageBitmap | null> {
+    const cached = this.getBitmap(url);
+    if (cached) {
+      return Promise.resolve(cached);
+    }
+
+    const blob = this.blobs.get(url);
+    if (!blob || typeof createImageBitmap !== "function") {
+      return Promise.resolve(null);
+    }
+
+    const pending = this.inflightBitmaps.get(url);
+    if (pending) {
+      return pending;
+    }
+
+    const promise = createImageBitmap(blob)
+      .then((bitmap) => {
+        this.putBitmap(url, bitmap);
+        return bitmap;
+      })
+      .catch(() => null)
+      .finally(() => {
+        this.inflightBitmaps.delete(url);
+      });
+
+    this.inflightBitmaps.set(url, promise);
+    return promise;
+  }
+
+  prefetchBitmapWindow(
+    frameTimes: readonly number[],
+    centerIdx: number,
+    urlForFrame: (ts: number) => string,
+    radius: number = WINDOW_PREFETCH_RADIUS,
+  ): void {
+    const n = frameTimes.length;
+    if (n === 0 || centerIdx < 0) {
+      return;
+    }
+
+    for (let offset = 1; offset <= radius; offset++) {
+      const forward = centerIdx + offset;
+      if (forward < n) {
+        const url = urlForFrame(frameTimes[forward]);
+        if (this.blobs.has(url) && !this.bitmaps.has(url)) {
+          void this.decodeBitmap(url);
+        }
+      }
+      const backward = centerIdx - offset;
+      if (backward >= 0) {
+        const url = urlForFrame(frameTimes[backward]);
+        if (this.blobs.has(url) && !this.bitmaps.has(url)) {
+          void this.decodeBitmap(url);
+        }
+      }
+    }
+  }
+
+  findNearestBitmap(
+    frameTimes: readonly number[],
+    centerIdx: number,
+    urlForFrame: (ts: number) => string,
+    maxOffset: number = 48,
+  ): ImageBitmap | undefined {
+    const n = frameTimes.length;
+    for (let offset = 0; offset <= maxOffset; offset++) {
+      const right = centerIdx + offset;
+      if (right < n) {
+        const bitmap = this.bitmaps.get(urlForFrame(frameTimes[right]));
+        if (bitmap) {
+          return bitmap;
+        }
+      }
+      if (offset > 0) {
+        const left = centerIdx - offset;
+        if (left >= 0) {
+          const bitmap = this.bitmaps.get(urlForFrame(frameTimes[left]));
+          if (bitmap) {
+            return bitmap;
+          }
+        }
+      }
+    }
+    return undefined;
+  }
+
+  /**
+   * Streams a binary FPK1 frame pack from the backend into the compressed
+   * in-memory WebP blob store so random scrub jumps across the current hour
+   * decode locally in ~1-2ms with zero per-frame HTTP roundtrips.
+   */
+  loadPack(
+    packUrl: string,
+    urlForFrame: (ts: number) => string,
+    onFrame?: (ts: number, url: string) => void,
+  ): Promise<boolean> {
+    if (this.loadedPacks.has(packUrl)) {
+      return Promise.resolve(true);
+    }
+
+    const pending = this.inflightPacks.get(packUrl);
+    if (pending) {
+      return pending;
+    }
+
+    const promise = (async () => {
+      try {
+        const response = await fetch(packUrl, { credentials: "same-origin" });
+        if (!response.ok) {
+          return false;
+        }
+        const contentType = response.headers.get("content-type") ?? "";
+        if (!contentType.includes("application/octet-stream")) {
+          return false;
+        }
+
+        let stash: Uint8Array = new Uint8Array(0);
+        let headerParsed = false;
+        let framesParsed = 0;
+
+        const appendChunk = (chunk: Uint8Array) => {
+          if (stash.length === 0) {
+            stash = chunk;
+            return;
+          }
+          const combined = new Uint8Array(stash.length + chunk.length);
+          combined.set(stash, 0);
+          combined.set(chunk, stash.length);
+          stash = combined;
+        };
+
+        const consumeStash = (): boolean => {
+          let offset = 0;
+          if (!headerParsed) {
+            if (stash.length < 8) {
+              return true;
+            }
+            for (let i = 0; i < 4; i++) {
+              if (stash[i] !== FRAME_PACK_MAGIC[i]) {
+                return false;
+              }
+            }
+            headerParsed = true;
+            offset = 8;
+          }
+
+          while (stash.length - offset >= 12) {
+            const view = new DataView(
+              stash.buffer,
+              stash.byteOffset + offset,
+              12,
+            );
+            const ts = view.getFloat64(0, true);
+            const byteLen = view.getUint32(8, true);
+            if (stash.length - offset < 12 + byteLen) {
+              break;
+            }
+            const frameBytes = new Uint8Array(byteLen);
+            frameBytes.set(stash.subarray(offset + 12, offset + 12 + byteLen));
+            offset += 12 + byteLen;
+            const url = urlForFrame(ts);
+            this.putBlob(url, new Blob([frameBytes], { type: "image/webp" }));
+            framesParsed += 1;
+            onFrame?.(ts, url);
+          }
+
+          if (offset > 0) {
+            stash = stash.subarray(offset);
+          }
+          return true;
+        };
+
+        if (response.body && typeof response.body.getReader === "function") {
+          const reader = response.body.getReader();
+          for (;;) {
+            const { value, done } = await reader.read();
+            if (value && value.byteLength > 0) {
+              appendChunk(value);
+              if (!consumeStash()) {
+                await reader.cancel().catch(() => {});
+                return false;
+              }
+            }
+            if (done) {
+              break;
+            }
+          }
+        } else {
+          appendChunk(new Uint8Array(await response.arrayBuffer()));
+          if (!consumeStash()) {
+            return false;
+          }
+        }
+
+        if (!headerParsed) {
+          return false;
+        }
+        if (framesParsed > 0) {
+          this.loadedPacks.add(packUrl);
+        }
+        return true;
+      } catch {
+        return false;
+      } finally {
+        this.inflightPacks.delete(packUrl);
+      }
+    })();
+
+    this.inflightPacks.set(packUrl, promise);
+    return promise;
+  }
+
+  getPackedHighWater(scopeKey: string): number | undefined {
+    return this.packedHighWater.get(scopeKey);
+  }
+
+  setPackedHighWater(scopeKey: string, ts: number): void {
+    const prev = this.packedHighWater.get(scopeKey);
+    if (prev === undefined || ts > prev) {
+      this.packedHighWater.set(scopeKey, ts);
+    }
+  }
+
+  get blobCount(): number {
+    return this.blobs.size;
+  }
+
+  get bitmapCount(): number {
+    return this.bitmaps.size;
   }
 
   isFailed(url: string): boolean {
@@ -426,8 +690,63 @@ export class PreviewFrameImageCache {
 
   clear(): void {
     this.loaded.clear();
+    this.blobs.clear();
+    for (const bitmap of this.bitmaps.values()) {
+      try {
+        bitmap.close();
+      } catch {
+        // ignore
+      }
+    }
+    this.bitmaps.clear();
+    this.loadedPacks.clear();
+    this.packedHighWater.clear();
     this.failed.clear();
     this.queue.length = 0;
+  }
+
+  private putBlob(url: string, blob: Blob): void {
+    if (this.blobs.has(url)) {
+      this.blobs.delete(url);
+    }
+    while (this.blobs.size >= this.maxBlobEntries) {
+      const oldestKey = this.blobs.keys().next().value;
+      if (!oldestKey) {
+        break;
+      }
+      this.blobs.delete(oldestKey);
+    }
+    this.blobs.set(url, blob);
+  }
+
+  private putBitmap(url: string, bitmap: ImageBitmap): void {
+    const existing = this.bitmaps.get(url);
+    if (existing) {
+      if (existing !== bitmap) {
+        try {
+          existing.close();
+        } catch {
+          // ignore
+        }
+      }
+      this.bitmaps.delete(url);
+    }
+    while (this.bitmaps.size >= this.maxBitmapEntries) {
+      const oldestKey = this.bitmaps.keys().next().value;
+      if (!oldestKey) {
+        break;
+      }
+      const evicted = this.bitmaps.get(oldestKey);
+      this.bitmaps.delete(oldestKey);
+      if (evicted) {
+        try {
+          evicted.close();
+        } catch {
+          // ignore
+        }
+      }
+    }
+    this.bitmaps.set(url, bitmap);
   }
 
   private pump(): void {

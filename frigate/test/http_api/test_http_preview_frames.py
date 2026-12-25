@@ -2,6 +2,7 @@
 
 import os
 import shutil
+import struct
 import tempfile
 import time
 from unittest.mock import MagicMock, patch
@@ -96,3 +97,73 @@ class TestHttpPreviewFrames(BaseTestHttp):
 
         assert response.status_code == 200
         assert self._concat_files(mock_run) == set(self.own_frames)
+
+    def test_frame_pack_streams_binary_and_excludes_sibling_camera(self):
+        t2 = self.start_ts + 2.5
+        t3 = self.start_ts + 5.0
+        with open(
+            os.path.join(
+                self.preview_dir, f"preview_{CAMERA}-{t2}.{PREVIEW_FRAME_TYPE}"
+            ),
+            "wb",
+        ) as f:
+            f.write(b"RIFFwebp-frame-2")
+        with open(
+            os.path.join(
+                self.preview_dir, f"preview_{CAMERA}-{t3}.{PREVIEW_FRAME_TYPE}"
+            ),
+            "wb",
+        ) as f:
+            f.write(b"RIFFwebp-frame-3")
+
+        with AuthTestClient(self.app) as client:
+            response = client.get(
+                f"/preview/{CAMERA}/start/{self.start_ts}/end/inf/frame_pack"
+            )
+
+        assert response.status_code == 200
+        assert response.headers["content-type"] == "application/octet-stream"
+
+        raw = response.content
+        assert raw[:4] == b"FPK1"
+        (count,) = struct.unpack_from("<I", raw, 4)
+        assert count == 3
+
+        offset = 8
+        records: list[tuple[float, bytes]] = []
+        while offset < len(raw):
+            ts, size = struct.unpack_from("<dI", raw, offset)
+            offset += 12
+            records.append((ts, raw[offset : offset + size]))
+            offset += size
+
+        assert offset == len(raw)
+        assert records == [
+            (self.start_ts + 1, b"frame"),
+            (t2, b"RIFFwebp-frame-2"),
+            (t3, b"RIFFwebp-frame-3"),
+        ]
+
+    def test_frame_pack_respects_max_frames_cap(self):
+        for i in range(2, 12):
+            self._write_frame(CAMERA, self.start_ts + i)
+
+        with AuthTestClient(self.app) as client:
+            response = client.get(
+                f"/preview/{CAMERA}/start/{self.start_ts}/end/inf/frame_pack?max_frames=4"
+            )
+
+        assert response.status_code == 200
+        raw = response.content
+        assert raw[:4] == b"FPK1"
+        offset = 8
+        timestamps: list[float] = []
+        while offset < len(raw):
+            ts, size = struct.unpack_from("<dI", raw, offset)
+            offset += 12 + size
+            timestamps.append(ts)
+
+        # Downsampled slice keeps first and last timestamps without exceeding budget+1
+        assert timestamps[0] == self.start_ts + 1
+        assert timestamps[-1] == self.start_ts + 11
+        assert len(timestamps) <= 5
