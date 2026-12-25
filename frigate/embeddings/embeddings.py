@@ -30,8 +30,6 @@ from frigate.util.builtin import EventsPerSecond, InferenceSpeed, serialize
 from frigate.util.file import get_event_thumbnail_bytes
 
 from .genai_embedding import GenAIEmbedding
-from .onnx.jina_v1_embedding import JinaV1ImageEmbedding, JinaV1TextEmbedding
-from .onnx.jina_v2_embedding import JinaV2Embedding
 
 logger = logging.getLogger(__name__)
 
@@ -128,6 +126,8 @@ class Embeddings:
                 input_data, embedding_type="vision"
             )
         elif model_cfg == SemanticSearchModelEnum.jinav2:
+            from .onnx.jina_v2_embedding import JinaV2Embedding
+
             # Single JinaV2Embedding instance for both text and vision
             self.embedding = JinaV2Embedding(
                 model_size=self.config.semantic_search.model_size,
@@ -142,6 +142,11 @@ class Embeddings:
                 input_data, embedding_type="vision"
             )
         else:
+            from .onnx.jina_v1_embedding import (
+                JinaV1ImageEmbedding,
+                JinaV1TextEmbedding,
+            )
+
             # Default to jinav1
             self.text_embedding = JinaV1TextEmbedding(
                 model_size=config.semantic_search.model_size,

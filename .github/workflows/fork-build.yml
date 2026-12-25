@@ -6,6 +6,22 @@ on:
   push:
     branches: [dev]
   workflow_dispatch:
+    inputs:
+      cuda_archs:
+        description: "Comma-separated NVIDIA SM architectures to retain (default: 75 for Turing GTX 16xx/RTX 20xx; e.g. 75,86,89)"
+        required: false
+        default: "75"
+        type: string
+      cublas_version:
+        description: "nvidia-cublas-cu12 version (use 12.4.5.8+ for sm_89/sm_90)"
+        required: false
+        default: "12.0.1.189"
+        type: string
+      cudnn_version:
+        description: "nvidia-cudnn-cu12 version"
+        required: false
+        default: "9.1.0.70"
+        type: string
 
 concurrency:
   group: fork-build-${{ github.ref }}
@@ -68,33 +84,90 @@ jobs:
           echo "frigate_version=${BASE_VER}-${SHORT_SHA}-fork" >> "$GITHUB_OUTPUT"
           echo "image=ghcr.io/${REPO_LOWER}" >> "$GITHUB_OUTPUT"
 
-      - name: Build TensorRT overlay image
+      - name: Free runner disk space for multi-stage build
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - name: Build slim TensorRT image
         uses: docker/build-push-action@v6
         with:
           context: .
-          file: docker/fork/Dockerfile.overlay
+          file: docker/fork/Dockerfile.tensorrt
           load: true
           tags: ${{ steps.meta.outputs.image }}:test-local
           build-args: |
             GIT_COMMIT_HASH=${{ steps.meta.outputs.short_sha }}
             FRIGATE_VERSION=${{ steps.meta.outputs.frigate_version }}
+            CUDA_ARCHS=${{ inputs.cuda_archs || '75' }}
+            CUBLAS_VERSION=${{ inputs.cublas_version || '12.0.1.189' }}
+            CUDNN_VERSION=${{ inputs.cudnn_version || '9.1.0.70' }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      - name: Verify nginx config, mypy, and backend unit tests inside image
+      - name: Enforce 10x image size budget
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}:test-local
+          CUDA_ARCHS: ${{ inputs.cuda_archs || '75' }}
+        run: |
+          set -euo pipefail
+          IMG_BYTES="$(docker image inspect -f '{{.Size}}' "${IMAGE}")"
+          ROOTFS_MB="$(docker run --rm --entrypoint "" "${IMAGE}" sh -c 'du -sm -x / | cut -f1')"
+          echo "Image size: ${IMG_BYTES} bytes ($(awk "BEGIN {printf \"%.2f GB\", ${IMG_BYTES}/1000000000}"))"
+          echo "Container rootfs: ${ROOTFS_MB} MB"
+          if [ "${CUDA_ARCHS}" = "75" ]; then
+            if [ "${IMG_BYTES}" -gt 1550000000 ]; then
+              echo "ERROR: Image size ${IMG_BYTES} bytes exceeds 1.55 GB (10x target vs 15.53 GB baseline)."
+              exit 1
+            fi
+            if [ "${ROOTFS_MB}" -gt 990 ]; then
+              echo "ERROR: Rootfs ${ROOTFS_MB} MB exceeds 990 MB (10x target vs 9.90 GB baseline)."
+              exit 1
+            fi
+          fi
+
+      - name: Verify nginx, go2rtc, FFmpeg CUDA, runtime imports, unit tests, and mypy inside image
         run: |
           docker run --rm --shm-size=256m --entrypoint "" \
             -v "${{ github.workspace }}/docker/main/requirements-dev.txt:/tmp/requirements-dev.txt:ro" \
+            -v "${{ github.workspace }}/docker/fork/prune_cuda_fatbins.py:/opt/frigate/docker/fork/prune_cuda_fatbins.py:ro" \
             "${{ steps.meta.outputs.image }}:test-local" sh -c '
             set -e
+            ! ldd /usr/local/nginx/sbin/nginx /usr/lib/ffmpeg/8.0/bin/ffmpeg /usr/lib/ffmpeg/8.0/bin/ffprobe /usr/lib/ffmpeg/8.0/lib/libav*.so /usr/local/lib/python3.11/dist-packages/cv2/python-3.11/cv2*.so | grep -iE "not found|libicu"
             cp -r /usr/local/nginx/conf /tmp/nginx_conf_test
             mkdir -p /tmp/nginx/client_body /tmp/nginx/proxy /tmp/nginx/fastcgi /tmp/nginx/uwsgi /tmp/nginx/scgi
             touch /tmp/nginx_conf_test/listen.conf /tmp/nginx_conf_test/base_path.conf
             /usr/local/nginx/sbin/nginx -t -p /usr/local/nginx -c /tmp/nginx_conf_test/nginx.conf
+            /usr/local/go2rtc/bin/go2rtc --version
+            /usr/lib/ffmpeg/8.0/bin/ffmpeg -hide_banner -hwaccels | grep -qw cuda
+            /usr/lib/ffmpeg/8.0/bin/ffmpeg -hide_banner -filters | grep -qw scale_cuda
+            /usr/lib/ffmpeg/8.0/bin/ffmpeg -hide_banner -decoders | grep -qw h264_cuvid
+            /usr/lib/ffmpeg/8.0/bin/ffmpeg -hide_banner -decoders | grep -qw hevc_cuvid
+            /usr/lib/ffmpeg/8.0/bin/ffmpeg -hide_banner -encoders | grep -qw h264_nvenc
+            /usr/lib/ffmpeg/8.0/bin/ffmpeg -hide_banner -encoders | grep -qw hevc_nvenc
+            /usr/lib/ffmpeg/8.0/bin/ffmpeg -hide_banner -encoders | grep -qw libwebp
+            /usr/lib/ffmpeg/8.0/bin/ffprobe -version >/dev/null
+            python3 -c "import cv2, onnxruntime, tflite_runtime.interpreter, norfair, websockets.sync.client, filelock, regex, ollama, py3nvml; assert hasattr(cv2.face, \"createFacemarkLBF\"); assert hasattr(cv2, \"FaceDetectorYN\"); assert \"CUDAExecutionProvider\" in onnxruntime.get_available_providers()"
             cd /opt/frigate
-            pip3 install --no-cache-dir -q --break-system-packages -r /tmp/requirements-dev.txt
+            python3 -u -m unittest \
+              frigate.test.http_api.test_http_media \
+              frigate.test.http_api.test_http_preview_frames \
+              frigate.test.http_api.test_http_review \
+              frigate.test.test_recording_coverage \
+              frigate.test.test_camera_maintainer \
+              frigate.test.test_camera_watchdog \
+              frigate.test.test_wall_clock_step \
+              frigate.test.test_motion_detector \
+              frigate.test.test_stationary_classifier \
+              frigate.test.test_ffmpeg_presets \
+              frigate.test.test_detection_runners \
+              frigate.test.test_prune_cuda_fatbins \
+              frigate.test.test_audio_transcription_genai \
+              frigate.test.test_face_detector \
+              frigate.test.test_norfair_tracker_modes
+            curl -fsSL https://bootstrap.pypa.io/get-pip.py | python3 - --break-system-packages -q pip
+            pip3 install --no-cache-dir -q --break-system-packages mypy types-requests -r /tmp/requirements-dev.txt
             python3 -u -m mypy --config-file frigate/mypy.ini frigate
-            python3 -u -m unittest frigate.test.http_api.test_http_media frigate.test.http_api.test_http_preview_frames frigate.test.test_recording_coverage frigate.test.test_camera_maintainer frigate.test.test_camera_watchdog frigate.test.test_wall_clock_step
           '
 
       - name: Log in to GHCR

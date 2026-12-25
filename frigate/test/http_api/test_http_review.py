@@ -864,6 +864,33 @@ class TestHttpReview(BaseTestHttp):
                 response_json[1],
             )
 
+    def test_review_activity_motion_multi_camera_and_no_gap_chunk(self):
+        # Align to a scale=10 boundary so bucket timestamps are deterministic
+        base = (int(datetime.now().timestamp()) // 10) * 10
+
+        with AuthTestClient(self.app) as client:
+            # Two consecutive scale=10 buckets with no gap between them:
+            # min_val is the smaller recording (50), not 0, so 50 -> 0.0 and 150 -> 100.0.
+            super().insert_mock_recording("rec1", base + 1, base + 5, motion=50)
+            super().insert_mock_recording("rec2", base + 12, base + 18, motion=150)
+            params = {
+                "after": base,
+                "before": base + 20,
+                "scale": 10,
+            }
+            response = client.get("/review/activity/motion", params=params)
+            assert response.status_code == 200
+            response_json = response.json()
+            assert len(response_json) == 2
+            self.assertDictEqual(
+                {"motion": 0.0, "camera": "front_door", "start_time": base},
+                response_json[0],
+            )
+            self.assertDictEqual(
+                {"motion": 100.0, "camera": "front_door", "start_time": base + 10},
+                response_json[1],
+            )
+
     ####################################################################################################################
     ###################################  GET /review/event/{event_id} Endpoint   #######################################
     ####################################################################################################################

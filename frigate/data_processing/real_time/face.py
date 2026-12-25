@@ -281,6 +281,8 @@ class FaceRealTimeProcessor(RealTimeProcessorApi):
                 np.frombuffer(base64.b64decode(request_data["image"]), dtype=np.uint8),
                 cv2.IMREAD_COLOR,
             )
+            if img is None:
+                return {"message": "Failed to decode image.", "success": False}
 
             # detect faces with lower confidence since we expect the face
             # to be visible in uploaded images
@@ -314,6 +316,11 @@ class FaceRealTimeProcessor(RealTimeProcessorApi):
                     ),
                     cv2.IMREAD_COLOR,
                 )
+                if img is None:
+                    return {
+                        "message": "Failed to decode image.",
+                        "success": False,
+                    }
 
                 # detect faces with lower confidence since we expect the face
                 # to be visible in uploaded images

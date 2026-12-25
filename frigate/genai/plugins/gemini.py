@@ -191,7 +191,7 @@ class GeminiClient(GenAIClient):
         try:
             if response.text is None:
                 return None
-            description = response.text.strip()
+            description = str(response.text).strip()
         except (ValueError, AttributeError):
             # No description was generated
             return None
@@ -353,7 +353,7 @@ class GeminiClient(GenAIClient):
         if total is None:
             raise ValueError("count_tokens returned no total")
 
-        return total
+        return int(total)
 
     @property
     def supports_embeddings(self) -> bool:

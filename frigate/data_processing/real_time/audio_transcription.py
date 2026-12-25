@@ -17,10 +17,6 @@ from frigate.const import AUDIO_DURATION, MODEL_CACHE_DIR
 from frigate.data_processing.common.audio_transcription.model import (
     AudioTranscriptionModelRunner,
 )
-from frigate.data_processing.real_time.whisper_online import (
-    FasterWhisperASR,
-    OnlineASRProcessor,
-)
 from frigate.util.audio import (
     clean_transcript,
     pcm16_to_wav,
@@ -32,8 +28,9 @@ from ..types import DataProcessorMetrics
 from .api import RealTimeProcessorApi
 
 if TYPE_CHECKING:
-    # importing frigate.genai eagerly would pull the provider SDKs into the
-    # audio process even when transcription runs on a local model
+    # importing frigate.genai or whisper_online eagerly would pull optional SDKs
+    # into the audio process even when local Whisper transcription is unused
+    from frigate.data_processing.real_time.whisper_online import FasterWhisperASR
     from frigate.genai.manager import GenAIClientManager
 
 logger = logging.getLogger(__name__)
@@ -99,6 +96,11 @@ class AudioTranscriptionRealTimeProcessor(RealTimeProcessorApi):
 
         try:
             if self.config.audio_transcription.model_size == "large":
+                from frigate.data_processing.real_time.whisper_online import (
+                    FasterWhisperASR,
+                    OnlineASRProcessor,
+                )
+
                 # Whisper models need to be per-process and can only run one stream at a time
                 # TODO: try parallel: https://github.com/SYSTRAN/faster-whisper/issues/100
                 logger.debug(f"Loading Whisper model for {self.camera_config.name}")

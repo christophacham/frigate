@@ -2,7 +2,6 @@ import logging
 
 import cv2
 import numpy as np
-from scipy.ndimage import gaussian_filter
 
 from frigate.camera import PTZMetrics
 from frigate.config.config import RuntimeMotionConfig
@@ -115,7 +114,14 @@ class ImprovedMotionDetector(MotionDetector):
         # Setting masked pixels to zero, to match the average frame at startup
         resized_frame[self.mask] = [0]
 
-        resized_frame = gaussian_filter(resized_frame, sigma=1, radius=self.blur_radius)
+        ksize = 2 * self.blur_radius + 1
+        resized_frame = cv2.GaussianBlur(
+            resized_frame,
+            (ksize, ksize),
+            sigmaX=1.0,
+            sigmaY=1.0,
+            borderType=cv2.BORDER_REFLECT,
+        )
 
         if self.save_images:
             blurred_saved = resized_frame.copy()
