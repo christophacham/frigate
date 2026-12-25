@@ -1,10 +1,11 @@
-"""Review apis."""
+"""Review APIs."""
 
 import asyncio
 import datetime
 import logging
 from functools import reduce
 from pathlib import Path
+from typing import Any
 
 import pandas as pd
 from fastapi import APIRouter, Request
@@ -12,7 +13,16 @@ from fastapi.params import Depends
 from fastapi.responses import JSONResponse
 from peewee import Case, DoesNotExist, fn, operator
 from playhouse.shortcuts import model_to_dict
+from pydantic import BaseModel, conlist, constr
+from pydantic.json_schema import SkipJsonSchema
 
+from frigate.api.api_util import (
+    GenericResponse,
+    api_error,
+    api_ok,
+    filter_allowed_cameras,
+    sqlite_local_strftime,
+)
 from frigate.api.auth import (
     allow_any_authenticated,
     get_allowed_cameras_for_filter,
@@ -21,13 +31,6 @@ from frigate.api.auth import (
     require_full_camera_access,
     require_role,
 )
-from frigate.api.defs.query.review_query_parameters import (
-    ReviewActivityMotionQueryParams,
-    ReviewQueryParams,
-    ReviewSummaryQueryParams,
-)
-from frigate.api.defs.request.review_body import ReviewModifyMultipleBody
-from frigate.api.defs.response.generic_response import GenericResponse
 from frigate.api.defs.response.review_response import (
     ReviewActivityMotionResponse,
     ReviewSegmentResponse,
@@ -35,31 +38,116 @@ from frigate.api.defs.response.review_response import (
 )
 from frigate.api.defs.tags import Tags
 from frigate.const import STREAM_TYPE_MAIN
-from frigate.embeddings import EmbeddingsContext
 from frigate.models import Recordings, ReviewSegment, UserReviewStatus
 from frigate.review.types import SeverityEnum
 from frigate.util.recording_coverage import recording_overlap
-from frigate.util.time import get_dst_transitions
+from frigate.util.time import get_dst_transitions, offset_to_sqlite_modifiers
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=[Tags.review])
 
 
-def get_label_clause(label: str, include_audio: bool = True):
-    """Build a clause matching a label within a review segment's data.
+class ReviewQueryParams(BaseModel):
+    cameras: str = "all"
+    labels: str = "all"
+    zones: str = "all"
+    reviewed: int | SkipJsonSchema[None] = None
+    limit: int | SkipJsonSchema[None] = None
+    severity: SeverityEnum | SkipJsonSchema[None] = None
+    before: float | SkipJsonSchema[None] = None
+    after: float | SkipJsonSchema[None] = None
+    sort: str | SkipJsonSchema[None] = None
 
-    Verified objects are stored with a `-verified` suffix (eg. `person-verified`)
-    so that variant is matched as well.
-    """
+
+class ReviewSummaryQueryParams(BaseModel):
+    cameras: str = "all"
+    labels: str = "all"
+    zones: str = "all"
+    timezone: str = "UTC"
+
+
+class ReviewActivityMotionQueryParams(BaseModel):
+    cameras: str = "all"
+    before: float | SkipJsonSchema[None] = None
+    after: float | SkipJsonSchema[None] = None
+    scale: int = 30
+
+
+class ReviewModifyMultipleBody(BaseModel):
+    ids: conlist(constr(min_length=1), min_length=1)
+    reviewed: bool = True
+
+
+_SUMMARY_COUNT_KEYS = (
+    "reviewed_alert",
+    "reviewed_detection",
+    "total_alert",
+    "total_detection",
+)
+
+
+def get_label_clause(label: str, include_audio: bool = True):
+    """Build a clause matching a label (including `-verified`) in review data."""
     clause = (ReviewSegment.data["objects"].cast("text") % f'*"{label}"*') | (
         ReviewSegment.data["objects"].cast("text") % f'*"{label}-verified"*'
     )
-
     if include_audio:
         clause |= ReviewSegment.data["audio"].cast("text") % f'*"{label}"*'
-
     return clause
+
+
+def _build_review_filters(
+    camera_list: list[str],
+    labels: str | None,
+    zones: str | None = None,
+    *,
+    include_audio: bool = True,
+) -> list[Any]:
+    clauses: list[Any] = [ReviewSegment.camera << camera_list]
+    if labels and labels != "all":
+        clauses.append(
+            reduce(
+                operator.or_,
+                (
+                    get_label_clause(lbl, include_audio=include_audio)
+                    for lbl in labels.split(",")
+                ),
+            )
+        )
+    if zones and zones != "all":
+        clauses.append(
+            reduce(
+                operator.or_,
+                (
+                    ReviewSegment.data["zones"].cast("text") % f'*"{z}"*'
+                    for z in zones.split(",")
+                ),
+            )
+        )
+    return clauses
+
+
+def _join_user_status(query: Any, user_id: str) -> Any:
+    return query.left_outer_join(
+        UserReviewStatus,
+        on=(
+            (ReviewSegment.id == UserReviewStatus.review_segment)
+            & (UserReviewStatus.user_id == user_id)
+        ),
+    )
+
+
+def _severity_count_fields() -> tuple[Any, ...]:
+    is_alert = ReviewSegment.severity == SeverityEnum.alert
+    is_det = ReviewSegment.severity == SeverityEnum.detection
+    reviewed = UserReviewStatus.has_been_reviewed == True  # noqa: E712
+    return (
+        fn.SUM(Case(None, [(is_alert & reviewed, 1)], 0)).alias("reviewed_alert"),
+        fn.SUM(Case(None, [(is_det & reviewed, 1)], 0)).alias("reviewed_detection"),
+        fn.SUM(Case(None, [(is_alert, 1)], 0)).alias("total_alert"),
+        fn.SUM(Case(None, [(is_det, 1)], 0)).alias("total_detection"),
+    )
 
 
 @router.get(
@@ -75,69 +163,31 @@ async def review(
     if isinstance(current_user, JSONResponse):
         return current_user
 
-    user_id = current_user["username"]
+    camera_list = filter_allowed_cameras(params.cameras, allowed_cameras)
+    if not camera_list:
+        return JSONResponse(content=[])
 
-    cameras = params.cameras
-    labels = params.labels
-    zones = params.zones
-    reviewed = params.reviewed
-    limit = params.limit
-    severity = params.severity
-    before = (
-        params.before
-        if params.before is not None
-        else datetime.datetime.now().timestamp()
+    now = datetime.datetime.now()
+    before = params.before if params.before is not None else now.timestamp()
+    after = (
+        params.after
+        if params.after is not None
+        else (
+            0
+            if params.before is not None
+            else (now - datetime.timedelta(hours=24)).timestamp()
+        )
     )
 
-    if params.after is not None:
-        after = params.after
-    elif params.before is not None:
-        after = 0
-    else:
-        after = (datetime.datetime.now() - datetime.timedelta(hours=24)).timestamp()
-
-    clauses = [
+    clauses: list[Any] = [
         (ReviewSegment.start_time < before)
-        & ((ReviewSegment.end_time.is_null(True)) | (ReviewSegment.end_time > after))
+        & ((ReviewSegment.end_time.is_null(True)) | (ReviewSegment.end_time > after)),
+        *_build_review_filters(camera_list, params.labels, params.zones),
     ]
+    if params.severity:
+        clauses.append(ReviewSegment.severity == params.severity)
 
-    if cameras != "all":
-        requested = set(cameras.split(","))
-        filtered = requested.intersection(allowed_cameras)
-        if not filtered:
-            return JSONResponse(content=[])
-        camera_list = list(filtered)
-    else:
-        camera_list = allowed_cameras
-    clauses.append(ReviewSegment.camera << camera_list)
-
-    if labels != "all":
-        # use matching so segments with multiple labels
-        # still match on a search where any label matches
-        label_clauses = []
-        filtered_labels = labels.split(",")
-
-        for label in filtered_labels:
-            label_clauses.append(get_label_clause(label))
-        clauses.append(reduce(operator.or_, label_clauses))
-
-    if zones != "all":
-        # use matching so segments with multiple zones
-        # still match on a search where any zone matches
-        zone_clauses = []
-        filtered_zones = zones.split(",")
-
-        for zone in filtered_zones:
-            zone_clauses.append(
-                ReviewSegment.data["zones"].cast("text") % f'*"{zone}"*'
-            )
-        clauses.append(reduce(operator.or_, zone_clauses))
-
-    if severity:
-        clauses.append(ReviewSegment.severity == severity)
-
-    # Join with UserReviewStatus to get per-user review status
-    review_query = (
+    query = _join_user_status(
         ReviewSegment.select(
             ReviewSegment.id,
             ReviewSegment.camera,
@@ -149,35 +199,26 @@ async def review(
             fn.COALESCE(UserReviewStatus.has_been_reviewed, False).alias(
                 "has_been_reviewed"
             ),
+        ),
+        current_user["username"],
+    ).where(reduce(operator.and_, clauses))
+
+    if params.reviewed == 0:
+        query = query.where(
+            (UserReviewStatus.has_been_reviewed == False)  # noqa: E712
+            | UserReviewStatus.has_been_reviewed.is_null()
         )
-        .left_outer_join(
-            UserReviewStatus,
-            on=(
-                (ReviewSegment.id == UserReviewStatus.review_segment)
-                & (UserReviewStatus.user_id == user_id)
-            ),
-        )
-        .where(reduce(operator.and_, clauses))
+    elif params.reviewed == 1:
+        query = query.where(UserReviewStatus.has_been_reviewed == True)  # noqa: E712
+
+    order_by = (
+        ReviewSegment.start_time.asc()
+        if params.sort == "date_asc"
+        else ReviewSegment.start_time.desc()
     )
-
-    # Filter unreviewed items without subquery
-    if reviewed == 0:
-        review_query = review_query.where(
-            (UserReviewStatus.has_been_reviewed == False)
-            | (UserReviewStatus.has_been_reviewed.is_null())
-        )
-    elif reviewed == 1:
-        review_query = review_query.where(UserReviewStatus.has_been_reviewed == True)
-
-    if params.sort == "date_asc":
-        order_by = ReviewSegment.start_time.asc()
-    else:
-        order_by = ReviewSegment.start_time.desc()
-
-    # Apply ordering and limit
-    review_query = review_query.order_by(order_by).limit(limit).dicts().iterator()
-
-    return JSONResponse(content=[r for r in review_query])
+    return JSONResponse(
+        content=list(query.order_by(order_by).limit(params.limit).dicts().iterator())
+    )
 
 
 @router.get(
@@ -186,37 +227,21 @@ async def review(
     dependencies=[Depends(allow_any_authenticated())],
 )
 async def review_ids(request: Request, ids: str):
-    ids = ids.split(",")
-
-    if not ids:
-        return JSONResponse(
-            content=({"success": False, "message": "Valid list of ids must be sent"}),
-            status_code=400,
-        )
-
+    id_list = ids.split(",")
     try:
         reviews = list(
-            ReviewSegment.select().where(ReviewSegment.id << ids).dicts().iterator()
+            ReviewSegment.select().where(ReviewSegment.id << id_list).dicts().iterator()
         )
     except Exception:
-        return JSONResponse(
-            content=({"success": False, "message": "Review segments not found"}),
-            status_code=400,
-        )
+        return api_error("Review segments not found")
 
     found_ids = {r["id"] for r in reviews}
-    for review_id in ids:
+    for review_id in id_list:
         if review_id not in found_ids:
-            return JSONResponse(
-                content=(
-                    {"success": False, "message": f"Review {review_id} not found"}
-                ),
-                status_code=404,
-            )
+            return api_error(f"Review {review_id} not found", 404)
 
-    for review in reviews:
-        await require_camera_access(review["camera"], request=request)
-
+    for item in reviews:
+        await require_camera_access(item["camera"], request=request)
     return JSONResponse(reviews)
 
 
@@ -233,264 +258,70 @@ async def review_summary(
     if isinstance(current_user, JSONResponse):
         return current_user
 
+    camera_list = filter_allowed_cameras(params.cameras, allowed_cameras)
+    if not camera_list:
+        return JSONResponse(content={})
+
     user_id = current_user["username"]
-
     day_ago = (datetime.datetime.now() - datetime.timedelta(hours=24)).timestamp()
-
-    cameras = params.cameras
-    labels = params.labels
-    zones = params.zones
-
-    clauses = [(ReviewSegment.start_time > day_ago)]
-
-    if cameras != "all":
-        requested = set(cameras.split(","))
-        filtered = requested.intersection(allowed_cameras)
-        if not filtered:
-            return JSONResponse(content={})
-        camera_list = list(filtered)
-    else:
-        camera_list = allowed_cameras
-    clauses.append(ReviewSegment.camera << camera_list)
-
-    if labels != "all":
-        # use matching so segments with multiple labels
-        # still match on a search where any label matches
-        label_clauses = []
-        filtered_labels = labels.split(",")
-
-        for label in filtered_labels:
-            label_clauses.append(get_label_clause(label))
-        clauses.append(reduce(operator.or_, label_clauses))
-    if zones != "all":
-        # use matching so segments with multiple zones
-        # still match on a search where any zone matches
-        zone_clauses = []
-        filtered_zones = zones.split(",")
-
-        for zone in filtered_zones:
-            zone_clauses.append(
-                ReviewSegment.data["zones"].cast("text") % f'*"{zone}"*'
-            )
-        clauses.append(reduce(operator.or_, zone_clauses))
-
-    last_24_query = (
-        ReviewSegment.select(
-            fn.SUM(
-                Case(
-                    None,
-                    [
-                        (
-                            (ReviewSegment.severity == SeverityEnum.alert)
-                            & (UserReviewStatus.has_been_reviewed == True),
-                            1,
-                        )
-                    ],
-                    0,
-                )
-            ).alias("reviewed_alert"),
-            fn.SUM(
-                Case(
-                    None,
-                    [
-                        (
-                            (ReviewSegment.severity == SeverityEnum.detection)
-                            & (UserReviewStatus.has_been_reviewed == True),
-                            1,
-                        )
-                    ],
-                    0,
-                )
-            ).alias("reviewed_detection"),
-            fn.SUM(
-                Case(
-                    None,
-                    [
-                        (
-                            (ReviewSegment.severity == SeverityEnum.alert),
-                            1,
-                        )
-                    ],
-                    0,
-                )
-            ).alias("total_alert"),
-            fn.SUM(
-                Case(
-                    None,
-                    [
-                        (
-                            (ReviewSegment.severity == SeverityEnum.detection),
-                            1,
-                        )
-                    ],
-                    0,
-                )
-            ).alias("total_detection"),
-        )
-        .left_outer_join(
-            UserReviewStatus,
-            on=(
-                (ReviewSegment.id == UserReviewStatus.review_segment)
-                & (UserReviewStatus.user_id == user_id)
-            ),
-        )
-        .where(reduce(operator.and_, clauses))
+    last_24_clauses = [
+        ReviewSegment.start_time > day_ago,
+        *_build_review_filters(camera_list, params.labels, params.zones),
+    ]
+    last_24 = (
+        _join_user_status(ReviewSegment.select(*_severity_count_fields()), user_id)
+        .where(reduce(operator.and_, last_24_clauses))
         .dicts()
         .get()
     )
 
-    clauses = []
-
-    if cameras != "all":
-        requested = set(cameras.split(","))
-        filtered = requested.intersection(allowed_cameras)
-        if not filtered:
-            return JSONResponse(content={})
-        camera_list = list(filtered)
-    else:
-        camera_list = allowed_cameras
-    clauses.append(ReviewSegment.camera << camera_list)
-
-    if labels != "all":
-        # use matching so segments with multiple labels
-        # still match on a search where any label matches
-        label_clauses = []
-        filtered_labels = labels.split(",")
-
-        for label in filtered_labels:
-            label_clauses.append(get_label_clause(label, include_audio=False))
-
-        clauses.append(reduce(operator.or_, label_clauses))
-
-    # Find the time range of available data
-    time_range_query = (
+    all_time_clauses = _build_review_filters(
+        camera_list, params.labels, include_audio=False
+    )
+    all_time_where = reduce(operator.and_, all_time_clauses)
+    bounds = (
         ReviewSegment.select(
             fn.MIN(ReviewSegment.start_time).alias("min_time"),
             fn.MAX(ReviewSegment.start_time).alias("max_time"),
         )
-        .where(reduce(operator.and_, clauses) if clauses else True)
+        .where(all_time_where)
         .dicts()
         .get()
     )
 
-    min_time = time_range_query.get("min_time")
-    max_time = time_range_query.get("max_time")
-
-    data = {
-        "last24Hours": last_24_query,
-    }
-
-    # If no data, return early
-    if min_time is None or max_time is None:
+    data: dict[str, Any] = {"last24Hours": last_24}
+    if bounds["min_time"] is None or bounds["max_time"] is None:
         return JSONResponse(content=data)
 
-    # Get DST transition periods
-    dst_periods = get_dst_transitions(params.timezone, min_time, max_time)
-
-    day_in_seconds = 60 * 60 * 24
-
-    # Query each DST period separately with the correct offset
-    for period_start, period_end, period_offset in dst_periods:
-        # Calculate hour/minute modifiers for this period
-        hours_offset = int(period_offset / 60 / 60)
-        minutes_offset = int(period_offset / 60 - hours_offset * 60)
-        period_hour_modifier = f"{hours_offset} hour"
-        period_minute_modifier = f"{minutes_offset} minute"
-
-        # Build clauses including time range for this period
-        period_clauses = clauses.copy()
-        period_clauses.append(
-            (ReviewSegment.start_time >= period_start)
-            & (ReviewSegment.start_time <= period_end)
-        )
-
+    for period_start, period_end, period_offset in get_dst_transitions(
+        params.timezone, bounds["min_time"], bounds["max_time"]
+    ):
+        hour_mod, min_mod = offset_to_sqlite_modifiers(period_offset)
         period_query = (
-            ReviewSegment.select(
-                fn.strftime(
-                    "%Y-%m-%d",
-                    fn.datetime(
-                        ReviewSegment.start_time,
-                        "unixepoch",
-                        period_hour_modifier,
-                        period_minute_modifier,
-                    ),
-                ).alias("day"),
-                fn.SUM(
-                    Case(
-                        None,
-                        [
-                            (
-                                (ReviewSegment.severity == SeverityEnum.alert)
-                                & (UserReviewStatus.has_been_reviewed == True),
-                                1,
-                            )
-                        ],
-                        0,
-                    )
-                ).alias("reviewed_alert"),
-                fn.SUM(
-                    Case(
-                        None,
-                        [
-                            (
-                                (ReviewSegment.severity == SeverityEnum.detection)
-                                & (UserReviewStatus.has_been_reviewed == True),
-                                1,
-                            )
-                        ],
-                        0,
-                    )
-                ).alias("reviewed_detection"),
-                fn.SUM(
-                    Case(
-                        None,
-                        [
-                            (
-                                (ReviewSegment.severity == SeverityEnum.alert),
-                                1,
-                            )
-                        ],
-                        0,
-                    )
-                ).alias("total_alert"),
-                fn.SUM(
-                    Case(
-                        None,
-                        [
-                            (
-                                (ReviewSegment.severity == SeverityEnum.detection),
-                                1,
-                            )
-                        ],
-                        0,
-                    )
-                ).alias("total_detection"),
-            )
-            .left_outer_join(
-                UserReviewStatus,
-                on=(
-                    (ReviewSegment.id == UserReviewStatus.review_segment)
-                    & (UserReviewStatus.user_id == user_id)
+            _join_user_status(
+                ReviewSegment.select(
+                    sqlite_local_strftime(
+                        ReviewSegment.start_time, "%Y-%m-%d", hour_mod, min_mod
+                    ).alias("day"),
+                    *_severity_count_fields(),
                 ),
+                user_id,
             )
-            .where(reduce(operator.and_, period_clauses))
-            .group_by(
-                (ReviewSegment.start_time + period_offset).cast("int") / day_in_seconds
+            .where(
+                all_time_where
+                & (ReviewSegment.start_time >= period_start)
+                & (ReviewSegment.start_time <= period_end)
             )
+            .group_by((ReviewSegment.start_time + period_offset).cast("int") / 86400)
             .order_by(ReviewSegment.start_time.desc())
         )
-
-        # Merge results from this period
-        for e in period_query.dicts().iterator():
-            day_key = e["day"]
+        for row in period_query.dicts().iterator():
+            day_key = row["day"]
             if day_key in data:
-                # Merge counts if day already exists (edge case at DST boundary)
-                data[day_key]["reviewed_alert"] += e["reviewed_alert"] or 0
-                data[day_key]["reviewed_detection"] += e["reviewed_detection"] or 0
-                data[day_key]["total_alert"] += e["total_alert"] or 0
-                data[day_key]["total_detection"] += e["total_detection"] or 0
+                for key in _SUMMARY_COUNT_KEYS:
+                    data[day_key][key] += row[key] or 0
             else:
-                data[day_key] = e
+                data[day_key] = row
 
     return JSONResponse(content=data)
 
@@ -509,34 +340,26 @@ async def set_multiple_reviewed(
         return current_user
 
     user_id = current_user["username"]
-
     reviews = list(
         ReviewSegment.select(ReviewSegment.id, ReviewSegment.camera).where(
             ReviewSegment.id << body.ids
         )
     )
+    for item in reviews:
+        await require_camera_access(item.camera, request=request)
 
-    for review in reviews:
-        await require_camera_access(review.camera, request=request)
-
-    found_ids = [r.id for r in reviews]
-
-    if found_ids:
-        existing_statuses = list(
-            UserReviewStatus.select().where(
+    if found_ids := [r.id for r in reviews]:
+        existing = {
+            s.review_segment_id: s
+            for s in UserReviewStatus.select().where(
                 (UserReviewStatus.user_id == user_id)
                 & (UserReviewStatus.review_segment << found_ids)
             )
-        )
-
-        status_by_review = {s.review_segment_id: s for s in existing_statuses}
-
-        to_update = []
-        to_create = []
-
+        }
+        to_update, to_create = [], []
         for review_id in found_ids:
-            if review_id in status_by_review:
-                status = status_by_review[review_id]
+            if review_id in existing:
+                status = existing[review_id]
                 if status.has_been_reviewed != body.reviewed:
                     status.has_been_reviewed = body.reviewed
                     to_update.append(status)
@@ -548,23 +371,15 @@ async def set_multiple_reviewed(
                         "has_been_reviewed": body.reviewed,
                     }
                 )
-
         if to_update:
             UserReviewStatus.bulk_update(
                 to_update, fields=[UserReviewStatus.has_been_reviewed], batch_size=100
             )
-
         if to_create:
             UserReviewStatus.insert_many(to_create).on_conflict_ignore().execute()
 
-    return JSONResponse(
-        content=(
-            {
-                "success": True,
-                "message": f"Marked multiple items as {'reviewed' if body.reviewed else 'unreviewed'}",
-            }
-        ),
-        status_code=200,
+    return api_ok(
+        f"Marked multiple items as {'reviewed' if body.reviewed else 'unreviewed'}"
     )
 
 
@@ -574,45 +389,33 @@ async def set_multiple_reviewed(
     dependencies=[Depends(require_role(["admin"]))],
 )
 def delete_reviews(body: ReviewModifyMultipleBody):
-    list_of_ids = body.ids
     reviews = (
         ReviewSegment.select(
-            ReviewSegment.camera,
-            ReviewSegment.start_time,
-            ReviewSegment.end_time,
+            ReviewSegment.camera, ReviewSegment.start_time, ReviewSegment.end_time
         )
-        .where(ReviewSegment.id << list_of_ids)
+        .where(ReviewSegment.id << body.ids)
         .dicts()
         .iterator()
     )
     recording_ids = []
-
-    for review in reviews:
-        start_time = review["start_time"]
-        end_time = review["end_time"]
-        camera_name = review["camera"]
-        recordings = (
+    for item in reviews:
+        recs = (
             Recordings.select(Recordings.id, Recordings.path)
-            .where(recording_overlap(start_time, end_time))
-            .where(Recordings.camera == camera_name)
+            .where(recording_overlap(item["start_time"], item["end_time"]))
+            .where(Recordings.camera == item["camera"])
             .dicts()
             .iterator()
         )
+        for rec in recs:
+            Path(rec["path"]).unlink(missing_ok=True)
+            recording_ids.append(rec["id"])
 
-        for recording in recordings:
-            Path(recording["path"]).unlink(missing_ok=True)
-            recording_ids.append(recording["id"])
-
-    # delete recordings and review segments
     Recordings.delete().where(Recordings.id << recording_ids).execute()
-    ReviewSegment.delete().where(ReviewSegment.id << list_of_ids).execute()
+    ReviewSegment.delete().where(ReviewSegment.id << body.ids).execute()
     UserReviewStatus.delete().where(
-        UserReviewStatus.review_segment << list_of_ids
+        UserReviewStatus.review_segment << body.ids
     ).execute()
-
-    return JSONResponse(
-        content=({"success": True, "message": "Deleted review items."}), status_code=200
-    )
+    return api_ok("Deleted review items.")
 
 
 @router.get(
@@ -625,87 +428,59 @@ def motion_activity(
     allowed_cameras: list[str] = Depends(get_allowed_cameras_for_filter),
 ):
     """Get motion and audio activity."""
-    cameras = params.cameras
-    before = params.before or datetime.datetime.now().timestamp()
-    after = (
-        params.after
-        or (datetime.datetime.now() - datetime.timedelta(hours=1)).timestamp()
-    )
-    # get scale in seconds
+    camera_list = filter_allowed_cameras(params.cameras, allowed_cameras)
+    if not camera_list:
+        return JSONResponse(content=[])
+
+    now = datetime.datetime.now()
+    before = params.before or now.timestamp()
+    after = params.after or (now - datetime.timedelta(hours=1)).timestamp()
     scale = params.scale
 
-    clauses = [(Recordings.start_time > after) & (Recordings.end_time < before)]
-    clauses.append(Recordings.motion > 0)
-    # sub rows duplicate the camera's motion stats, so only count main rows
-    clauses.append(Recordings.stream_type == STREAM_TYPE_MAIN)
-
-    if cameras != "all":
-        requested = set(cameras.split(","))
-        filtered = requested.intersection(allowed_cameras)
-        if not filtered:
-            return JSONResponse(content=[])
-        camera_list = list(filtered)
-    else:
-        camera_list = list(allowed_cameras)
-
-    clauses.append(Recordings.camera << camera_list)
-
-    data: list[Recordings] = (
-        Recordings.select(
-            Recordings.camera,
-            Recordings.start_time,
-            Recordings.motion,
+    data = (
+        Recordings.select(Recordings.camera, Recordings.start_time, Recordings.motion)
+        .where(
+            (Recordings.start_time > after)
+            & (Recordings.end_time < before)
+            & (Recordings.motion > 0)
+            & (Recordings.stream_type == STREAM_TYPE_MAIN)
+            & (Recordings.camera << camera_list)
         )
-        .where(reduce(operator.and_, clauses))
         .order_by(Recordings.start_time.asc())
         .dicts()
         .iterator()
     )
 
-    # resample data using pandas to get activity on scaled basis
     df = pd.DataFrame(data, columns=["start_time", "motion", "camera"])
-
     if df.empty:
         logger.warning("No motion data found for the requested time range")
         return JSONResponse(content=[])
 
     df = df.astype(dtype={"motion": "float32"})
-
-    # set date as datetime index
     df["start_time"] = pd.to_datetime(df["start_time"], unit="s")
     df.set_index(["start_time"], inplace=True)
 
-    # normalize data
     motion = df["motion"].resample(f"{scale}s").max().fillna(0.0).to_frame()
+    cameras_series = (
+        df["camera"].resample(f"{scale}s").first().fillna("")
+        if len(camera_list) == 1
+        else df["camera"].resample(f"{scale}s").agg(lambda x: ",".join(set(x)))
+    )
+    df = motion.join(cameras_series)
 
-    if len(camera_list) == 1:
-        cameras = df["camera"].resample(f"{scale}s").first().fillna("")
-    else:
-        cameras = df["camera"].resample(f"{scale}s").agg(lambda x: ",".join(set(x)))
-    df = motion.join(cameras)
-
-    length = df.shape[0]
     chunk = int(60 * (60 / scale))
-
-    for i in range(0, length, chunk):
+    for i in range(0, df.shape[0], chunk):
         part = df.iloc[i : i + chunk]
         min_val, max_val = part["motion"].min(), part["motion"].max()
-        if min_val != max_val:
-            df.iloc[i : i + chunk, 0] = (
-                part["motion"].sub(min_val).div(max_val - min_val).mul(100).fillna(0)
-            )
-        else:
-            df.iloc[i : i + chunk, 0] = 0.0
+        df.iloc[i : i + chunk, 0] = (
+            part["motion"].sub(min_val).div(max_val - min_val).mul(100).fillna(0)
+            if min_val != max_val
+            else 0.0
+        )
 
-    # Drop resample gap-fill buckets. The resample above emits a row for every
-    # {scale}s bucket spanning the range, and buckets with no recording get a
-    # motion of 0 (from fillna) and an empty camera (from joining an empty set).
     df = df[df["camera"] != ""]
-
-    # change types for output
     df.index = df.index.as_unit("s").astype(int)
-    normalized = df.reset_index().to_dict("records")
-    return JSONResponse(content=normalized)
+    return JSONResponse(content=df.reset_index().to_dict("records"))
 
 
 @router.get(
@@ -718,19 +493,16 @@ async def get_review_from_event(
     allowed_cameras: list[str] = Depends(get_allowed_cameras_for_filter),
 ):
     try:
-        review = ReviewSegment.get(
+        item = ReviewSegment.get(
             (ReviewSegment.camera << allowed_cameras)
             & (
                 fn.instr(ReviewSegment.data["detections"].cast("text"), f'"{event_id}"')
                 > 0
             )
         )
-        return JSONResponse(model_to_dict(review))
+        return JSONResponse(model_to_dict(item))
     except DoesNotExist:
-        return JSONResponse(
-            content={"success": False, "message": "Review item not found"},
-            status_code=404,
-        )
+        return api_error("Review item not found", 404)
 
 
 @router.get(
@@ -740,14 +512,11 @@ async def get_review_from_event(
 )
 async def get_review(request: Request, review_id: str):
     try:
-        review = ReviewSegment.get(ReviewSegment.id == review_id)
-        await require_camera_access(review.camera, request=request)
-        return JSONResponse(content=model_to_dict(review))
+        item = ReviewSegment.get(ReviewSegment.id == review_id)
+        await require_camera_access(item.camera, request=request)
+        return JSONResponse(content=model_to_dict(item))
     except DoesNotExist:
-        return JSONResponse(
-            content={"success": False, "message": "Review item not found"},
-            status_code=404,
-        )
+        return api_error("Review item not found", 404)
 
 
 @router.put(
@@ -762,59 +531,26 @@ async def get_review(request: Request, review_id: str):
 )
 async def regenerate_review_description(request: Request, review_id: str):
     try:
-        review: ReviewSegment = ReviewSegment.get(ReviewSegment.id == review_id)
+        item: ReviewSegment = ReviewSegment.get(ReviewSegment.id == review_id)
     except DoesNotExist:
-        return JSONResponse(
-            content={
-                "success": False,
-                "message": "Review " + review_id + " not found",
-            },
-            status_code=404,
-        )
+        return api_error(f"Review {review_id} not found", 404)
 
-    await require_camera_access(review.camera, request=request)
+    await require_camera_access(item.camera, request=request)
+    if item.end_time is None:
+        return api_error(f"Review {review_id} has not ended yet")
 
-    if review.end_time is None:
-        return JSONResponse(
-            content={
-                "success": False,
-                "message": "Review " + review_id + " has not ended yet",
-            },
-            status_code=400,
-        )
-
-    camera_config = request.app.frigate_config.cameras.get(review.camera)
-
+    camera_config = request.app.frigate_config.cameras.get(item.camera)
     if camera_config is None or not camera_config.review.genai.enabled:
-        return JSONResponse(
-            content={
-                "success": False,
-                "message": "GenAI descriptions must be enabled for this camera",
-            },
-            status_code=400,
-        )
-
+        return api_error("GenAI descriptions must be enabled for this camera")
     if request.app.genai_manager.description_client is None:
-        return JSONResponse(
-            content={
-                "success": False,
-                "message": "A GenAI provider with the descriptions role must be configured",
-            },
-            status_code=400,
+        return api_error(
+            "A GenAI provider with the descriptions role must be configured"
         )
 
-    context: EmbeddingsContext = request.app.embeddings
-    await asyncio.to_thread(context.regenerate_review_description, review_id)
-
-    return JSONResponse(
-        content={
-            "success": True,
-            "message": "Review "
-            + review_id
-            + " description generation has been requested",
-        },
-        status_code=202,
+    await asyncio.to_thread(
+        request.app.embeddings.regenerate_review_description, review_id
     )
+    return api_ok(f"Review {review_id} description generation has been requested", 202)
 
 
 @router.delete(
@@ -830,39 +566,19 @@ async def set_not_reviewed(
     if isinstance(current_user, JSONResponse):
         return current_user
 
-    user_id = current_user["username"]
-
     try:
-        review: ReviewSegment = ReviewSegment.get(ReviewSegment.id == review_id)
+        item: ReviewSegment = ReviewSegment.get(ReviewSegment.id == review_id)
     except DoesNotExist:
-        return JSONResponse(
-            content=(
-                {"success": False, "message": "Review " + review_id + " not found"}
-            ),
-            status_code=404,
-        )
+        return api_error(f"Review {review_id} not found", 404)
 
-    await require_camera_access(review.camera, request=request)
-
-    try:
-        user_review = UserReviewStatus.get(
-            UserReviewStatus.user_id == user_id,
-            UserReviewStatus.review_segment == review,
-        )
-        # we could update here instead of delete if we need
-        user_review.delete_instance()
-    except DoesNotExist:
-        pass  # Already effectively "not reviewed"
-
-    return JSONResponse(
-        content=({"success": True, "message": f"Set Review {review_id} as not viewed"}),
-        status_code=200,
-    )
+    await require_camera_access(item.camera, request=request)
+    UserReviewStatus.delete().where(
+        (UserReviewStatus.user_id == current_user["username"])
+        & (UserReviewStatus.review_segment == item)
+    ).execute()
+    return api_ok(f"Set Review {review_id} as not viewed")
 
 
-# Intentionally not camera scoped, as the summary correlates each flagged event
-# with overlapping activity on other cameras. Restricted to callers who can
-# already see every camera, so the unscoped query discloses nothing.
 @router.post(
     "/review/summarize/start/{start_ts}/end/{end_ts}",
     dependencies=[Depends(require_full_camera_access)],
@@ -870,25 +586,9 @@ async def set_not_reviewed(
 )
 def generate_review_summary(request: Request, start_ts: float, end_ts: float):
     if not request.app.genai_manager.description_client:
-        return JSONResponse(
-            content=(
-                {
-                    "success": False,
-                    "message": "GenAI must be configured to use this feature.",
-                }
-            ),
-            status_code=400,
-        )
+        return api_error("GenAI must be configured to use this feature.")
 
-    context: EmbeddingsContext = request.app.embeddings
-    summary = context.generate_review_summary(start_ts, end_ts)
-
+    summary = request.app.embeddings.generate_review_summary(start_ts, end_ts)
     if summary:
-        return JSONResponse(
-            content=({"success": True, "summary": summary}), status_code=200
-        )
-    else:
-        return JSONResponse(
-            content=({"success": False, "message": "Failed to create summary."}),
-            status_code=500,
-        )
+        return api_ok(summary=summary)
+    return api_error("Failed to create summary.", 500)

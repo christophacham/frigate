@@ -1,12 +1,12 @@
-from pydantic import Field, field_validator
+from pydantic import Field
 
-from .base import FrigateBaseModel
+from .base import FrigateBaseModel, StrOrStrList
 
 __all__ = ["CameraGroupConfig"]
 
 
 class CameraGroupConfig(FrigateBaseModel):
-    cameras: str | list[str] = Field(
+    cameras: StrOrStrList = Field(
         default_factory=list,
         title="Camera list",
         description="Array of camera names included in this group.",
@@ -21,11 +21,3 @@ class CameraGroupConfig(FrigateBaseModel):
         title="Sort order",
         description="Numeric order used to sort camera groups in the UI; larger numbers appear later.",
     )
-
-    @field_validator("cameras", mode="before")
-    @classmethod
-    def validate_cameras(cls, v):
-        if isinstance(v, str) and "," not in v:
-            return [v]
-
-        return v

@@ -72,17 +72,25 @@ class BirdseyeLayoutConfig(FrigateBaseModel):
     )
 
 
-class BirdseyeConfig(FrigateBaseModel):
-    enabled: bool = Field(
+def _birdseye_enabled_field():
+    return Field(
         default=True,
         title="Enable Birdseye",
         description="Enable or disable the Birdseye view feature.",
     )
-    modes: list[BirdseyeModeEnum] = Field(
+
+
+def _birdseye_modes_field():
+    return Field(
         default=[BirdseyeModeEnum.all_objects],
         title="Activity types",
         description="Activity types that include cameras in Birdseye.",
     )
+
+
+class BirdseyeConfig(FrigateBaseModel):
+    enabled: bool = _birdseye_enabled_field()
+    modes: list[BirdseyeModeEnum] = _birdseye_modes_field()
 
     restream: bool = Field(
         default=False,
@@ -128,16 +136,8 @@ class BirdseyeConfig(FrigateBaseModel):
 
 # uses BaseModel because some global attributes are not available at the camera level
 class BirdseyeCameraConfig(BaseModel):
-    enabled: bool = Field(
-        default=True,
-        title="Enable Birdseye",
-        description="Enable or disable the Birdseye view feature.",
-    )
-    modes: list[BirdseyeModeEnum] = Field(
-        default=[BirdseyeModeEnum.all_objects],
-        title="Activity types",
-        description="Activity types that include cameras in Birdseye.",
-    )
+    enabled: bool = _birdseye_enabled_field()
+    modes: list[BirdseyeModeEnum] = _birdseye_modes_field()
 
     order: int = Field(
         default=0,

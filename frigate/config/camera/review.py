@@ -1,8 +1,8 @@
 from enum import Enum
 
-from pydantic import Field, field_validator
+from pydantic import Field
 
-from ..base import FrigateBaseModel
+from ..base import FrigateBaseModel, StrOrStrList
 
 __all__ = [
     "ReviewConfig",
@@ -54,7 +54,7 @@ class AlertsConfig(FrigateBaseModel):
         title="Alert labels",
         description="List of object labels that qualify as alerts (for example: car, person).",
     )
-    required_zones: str | list[str] = Field(
+    required_zones: StrOrStrList = Field(
         default_factory=list,
         title="Required zones",
         description="Zones that an object must enter to be considered an alert; leave empty to allow any zone.",
@@ -71,14 +71,6 @@ class AlertsConfig(FrigateBaseModel):
         description="Seconds to wait after no alert-causing activity before cutting off an alert.",
     )
 
-    @field_validator("required_zones", mode="before")
-    @classmethod
-    def validate_required_zones(cls, v):
-        if isinstance(v, str) and "," not in v:
-            return [v]
-
-        return v
-
 
 class DetectionsConfig(FrigateBaseModel):
     """Configure detections"""
@@ -94,7 +86,7 @@ class DetectionsConfig(FrigateBaseModel):
         title="Detection labels",
         description="List of object labels that qualify as detection events.",
     )
-    required_zones: str | list[str] = Field(
+    required_zones: StrOrStrList = Field(
         default_factory=list,
         title="Required zones",
         description="Zones that an object must enter to be considered a detection; leave empty to allow any zone.",
@@ -110,14 +102,6 @@ class DetectionsConfig(FrigateBaseModel):
         title="Original detections state",
         description="Tracks whether detections were originally enabled in the static configuration.",
     )
-
-    @field_validator("required_zones", mode="before")
-    @classmethod
-    def validate_required_zones(cls, v):
-        if isinstance(v, str) and "," not in v:
-            return [v]
-
-        return v
 
 
 class GenAIReviewConfig(FrigateBaseModel):

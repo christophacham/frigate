@@ -4,6 +4,25 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from frigate.jobs.vlm_watch import MAX_WATCH_MINUTES
+
+
+class ToolExecuteRequest(BaseModel):
+    """Request model for tool execution."""
+
+    tool_name: str
+    arguments: dict[str, Any]
+
+
+class VLMMonitorRequest(BaseModel):
+    """Request model for starting a VLM watch job."""
+
+    camera: str
+    condition: str
+    max_duration_minutes: int = Field(default=60, ge=1, le=MAX_WATCH_MINUTES)
+    labels: list[str] = []
+    zones: list[str] = []
+
 
 class ChatMessage(BaseModel):
     """A single message in a chat conversation."""

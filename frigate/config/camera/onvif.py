@@ -4,7 +4,7 @@ from pydantic import Field, field_validator
 
 from frigate.util.env import EnvString
 
-from ..base import FrigateBaseModel
+from ..base import FrigateBaseModel, parse_float_str_list
 from .objects import DEFAULT_TRACKED_OBJECTS
 
 __all__ = ["OnvifConfig", "PtzAutotrackConfig", "ZoomingModeEnum"]
@@ -73,22 +73,12 @@ class PtzAutotrackConfig(FrigateBaseModel):
     @field_validator("movement_weights", mode="before")
     @classmethod
     def validate_weights(cls, v):
-        if v is None:
-            return None
-
-        if isinstance(v, str):
-            weights = list(map(str, map(float, v.split(","))))
-        elif isinstance(v, list):
-            weights = [str(float(val)) for val in v]
-        else:
-            raise ValueError("Invalid type for movement_weights")
-
-        if len(weights) != 6:
-            raise ValueError(
-                "movement_weights must have exactly 6 floats, remove this line from your config and run autotracking calibration"
-            )
-
-        return weights
+        return parse_float_str_list(
+            v,
+            6,
+            "movement_weights",
+            "movement_weights must have exactly 6 floats, remove this line from your config and run autotracking calibration",
+        )
 
 
 class OnvifConfig(FrigateBaseModel):

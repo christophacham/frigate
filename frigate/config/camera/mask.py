@@ -4,12 +4,26 @@ from typing import Any
 
 from pydantic import Field, field_serializer
 
-from ..base import FrigateBaseModel
+from ..base import FrigateBaseModel, format_friendly_name
 
 __all__ = ["MotionMaskConfig", "ObjectMaskConfig"]
 
 
-class MotionMaskConfig(FrigateBaseModel):
+class _BaseMaskConfig(FrigateBaseModel):
+    def get_formatted_name(self, mask_id: str) -> str:
+        """Return friendly_name if set, otherwise a formatted mask ID."""
+        return format_friendly_name(self.friendly_name, mask_id)  # type: ignore[attr-defined]
+
+    @field_serializer("coordinates", when_used="json", check_fields=False)
+    def serialize_coordinates(self, value: Any, info: Any) -> Any:
+        return self.raw_coordinates if self.raw_coordinates else value  # type: ignore[attr-defined]
+
+    @field_serializer("raw_coordinates", when_used="json", check_fields=False)
+    def serialize_raw_coordinates(self, value: Any, info: Any) -> Any:
+        return None
+
+
+class MotionMaskConfig(_BaseMaskConfig):
     """Configuration for a single motion mask."""
 
     friendly_name: str | None = Field(
@@ -32,22 +46,8 @@ class MotionMaskConfig(FrigateBaseModel):
         default=None, title="Keep track of original state of motion mask."
     )
 
-    def get_formatted_name(self, mask_id: str) -> str:
-        """Return the friendly name if set, otherwise return a formatted version of the mask ID."""
-        if self.friendly_name:
-            return self.friendly_name
-        return mask_id.replace("_", " ").title()
 
-    @field_serializer("coordinates", when_used="json")
-    def serialize_coordinates(self, value: Any, info):
-        return self.raw_coordinates if self.raw_coordinates else value
-
-    @field_serializer("raw_coordinates", when_used="json")
-    def serialize_raw_coordinates(self, value: Any, info):
-        return None
-
-
-class ObjectMaskConfig(FrigateBaseModel):
+class ObjectMaskConfig(_BaseMaskConfig):
     """Configuration for a single object mask."""
 
     friendly_name: str | None = Field(
@@ -69,17 +69,3 @@ class ObjectMaskConfig(FrigateBaseModel):
     enabled_in_config: bool | None = Field(
         default=None, title="Keep track of original state of object mask."
     )
-
-    @field_serializer("coordinates", when_used="json")
-    def serialize_coordinates(self, value: Any, info):
-        return self.raw_coordinates if self.raw_coordinates else value
-
-    @field_serializer("raw_coordinates", when_used="json")
-    def serialize_raw_coordinates(self, value: Any, info):
-        return None
-
-    def get_formatted_name(self, mask_id: str) -> str:
-        """Return the friendly name if set, otherwise return a formatted version of the mask ID."""
-        if self.friendly_name:
-            return self.friendly_name
-        return mask_id.replace("_", " ").title()

@@ -1189,24 +1189,13 @@ class StreamInfoRetriever:
 
 
 def apply_section_update(camera_config, section: str, update: dict) -> str | None:
-    """Merge an update dict into a camera config section and rebuild runtime variants.
-
-    For motion and object filter sections, the plain Pydantic models are rebuilt
-    as RuntimeMotionConfig / RuntimeFilterConfig so that rasterized numpy masks
-    are recomputed.  This mirrors the logic in FrigateConfig.post_validation.
-
-    Args:
-        camera_config: The CameraConfig instance to update.
-        section: Config section name (e.g. "motion", "objects").
-        update: Nested dict of field updates to merge.
-
-    Returns:
-        None on success, or an error message string on failure.
-    """
-    from frigate.config.config import (
-        FilterConfig,
-        RuntimeFilterConfig,
+    """Merge an update dict into a camera config section and rebuild runtime variants."""
+    from frigate.config.camera.objects import FilterConfig
+    from frigate.config.runtime import (
         RuntimeMotionConfig,
+        rebuild_motion_config,
+        rebuild_object_filters,
+        rebuild_zones,
     )
 
     current = getattr(camera_config, section, None)
@@ -1218,88 +1207,35 @@ def apply_section_update(camera_config, section: str, update: dict) -> str | Non
 
         if section == "motion":
             merged = deep_merge(
-                current.model_dump(exclude_unset=True),
-                update,
-                override=True,
+                current.model_dump(exclude_unset=True), update, override=True
             )
             camera_config.motion = RuntimeMotionConfig(
                 frame_shape=frame_shape, **merged
             )
-
         elif section == "objects":
-            merged = deep_merge(
-                current.model_dump(),
-                update,
-                override=True,
-            )
+            merged = deep_merge(current.model_dump(), update, override=True)
             new_objects = current.__class__.model_validate(merged)
-
-            # Preserve private _all_objects from original config
             try:
                 new_objects._all_objects = current._all_objects
             except AttributeError:
                 pass
-
             for label in new_objects.track:
                 new_objects.filters.setdefault(label, FilterConfig())
-
-            # Rebuild RuntimeFilterConfig with merged global + per-object masks
-            for obj_name, filt in new_objects.filters.items():
-                merged_mask = dict(filt.mask)
-                if new_objects.mask:
-                    for gid, gmask in new_objects.mask.items():
-                        merged_mask[f"global_{gid}"] = gmask
-
-                new_objects.filters[obj_name] = RuntimeFilterConfig(
-                    frame_shape=frame_shape,
-                    mask=merged_mask,
-                    **filt.model_dump(exclude_unset=True, exclude={"mask", "raw_mask"}),
-                )
+            rebuild_object_filters(new_objects, frame_shape)
             camera_config.objects = new_objects
-
         elif section == "detect":
-            # apply detect first so frame_shape reflects the new resolution
-            # before we rebuild mask-dependent runtime configs below
             merged = deep_merge(current.model_dump(), update, override=True)
             camera_config.detect = current.__class__.model_validate(merged)
-
-            new_frame_shape = camera_config.frame_shape
-
-            # rebuild motion's rasterized_mask at the new frame_shape
+            new_shape = camera_config.frame_shape
             if camera_config.motion is not None:
-                camera_config.motion = RuntimeMotionConfig(
-                    frame_shape=new_frame_shape,
-                    **camera_config.motion.model_dump(exclude_unset=True),
+                camera_config.motion = rebuild_motion_config(
+                    camera_config.motion, new_shape
                 )
-
-            # rebuild per-object filter masks at the new frame_shape
-            for obj_name, filt in camera_config.objects.filters.items():
-                merged_mask = dict(filt.mask)
-                if camera_config.objects.mask:
-                    for gid, gmask in camera_config.objects.mask.items():
-                        merged_mask[f"global_{gid}"] = gmask
-
-                camera_config.objects.filters[obj_name] = RuntimeFilterConfig(
-                    frame_shape=new_frame_shape,
-                    mask=merged_mask,
-                    **filt.model_dump(exclude_unset=True, exclude={"mask", "raw_mask"}),
-                )
-
-            # Regenerate zone contours and per-zone filter masks at the new
-            # frame_shape so zone outlines and membership stay relative
-            for zone in camera_config.zones.values():
-                if zone.filters:
-                    for zone_obj_name, zone_filter in zone.filters.items():
-                        zone.filters[zone_obj_name] = RuntimeFilterConfig(
-                            frame_shape=new_frame_shape,
-                            **zone_filter.model_dump(exclude_unset=True),
-                        )
-                zone.generate_contour(new_frame_shape)
-
+            rebuild_object_filters(camera_config.objects, new_shape)
+            rebuild_zones(camera_config.zones, new_shape)
         else:
             merged = deep_merge(current.model_dump(), update, override=True)
             setattr(camera_config, section, current.__class__.model_validate(merged))
-
     except Exception:
         logger.exception("Config validation error")
         return "Validation error. Check logs for details."

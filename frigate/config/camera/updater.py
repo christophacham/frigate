@@ -40,6 +40,36 @@ class CameraConfigUpdateEnum(str, Enum):
     zones = "zones"
 
 
+# Direct CameraConfig attribute assignments; mqtt, ui, and refresh are intentional no-ops.
+_DIRECT_UPDATE_ATTRS: frozenset[CameraConfigUpdateEnum] = frozenset(
+    {
+        CameraConfigUpdateEnum.audio,
+        CameraConfigUpdateEnum.audio_transcription,
+        CameraConfigUpdateEnum.birdseye,
+        CameraConfigUpdateEnum.detect,
+        CameraConfigUpdateEnum.enabled,
+        CameraConfigUpdateEnum.face_recognition,
+        CameraConfigUpdateEnum.live,
+        CameraConfigUpdateEnum.lpr,
+        CameraConfigUpdateEnum.motion,
+        CameraConfigUpdateEnum.notifications,
+        CameraConfigUpdateEnum.objects,
+        CameraConfigUpdateEnum.onvif,
+        CameraConfigUpdateEnum.review,
+        CameraConfigUpdateEnum.semantic_search,
+        CameraConfigUpdateEnum.snapshots,
+        CameraConfigUpdateEnum.timestamp_style,
+        CameraConfigUpdateEnum.zones,
+    }
+)
+
+_NESTED_UPDATE_PATHS: dict[CameraConfigUpdateEnum, tuple[str, str]] = {
+    CameraConfigUpdateEnum.object_genai: ("objects", "genai"),
+    CameraConfigUpdateEnum.review_genai: ("review", "genai"),
+    CameraConfigUpdateEnum.autotracking: ("onvif", "autotracking"),
+}
+
+
 @dataclass
 class CameraConfigUpdateTopic:
     update_type: CameraConfigUpdateEnum
@@ -51,7 +81,7 @@ class CameraConfigUpdateTopic:
 
 
 class CameraConfigUpdatePublisher:
-    def __init__(self):
+    def __init__(self) -> None:
         self.publisher = ConfigPublisher()
 
     def publish_update(self, topic: CameraConfigUpdateTopic, config: Any) -> None:
@@ -67,117 +97,68 @@ class CameraConfigUpdateSubscriber:
         config: FrigateConfig | None,
         camera_configs: dict[str, CameraConfig],
         topics: list[CameraConfigUpdateEnum],
-    ):
+    ) -> None:
         self.config = config
         self.camera_configs = camera_configs
         self.topics = topics
 
         base_topic = "config/cameras"
-
-        # global subscribers must hear every camera; only narrow per-camera workers
         is_global_subscriber = (
             CameraConfigUpdateEnum.add in self.topics
             or CameraConfigUpdateEnum.remove in self.topics
         )
         if not is_global_subscriber and len(self.camera_configs) == 1:
-            base_topic += f"/{list(self.camera_configs.keys())[0]}"
+            base_topic += f"/{next(iter(self.camera_configs))}"
 
-        self.subscriber = ConfigSubscriber(
-            base_topic,
-            exact=False,
-        )
+        self.subscriber = ConfigSubscriber(base_topic, exact=False)
 
     def __update_config(
         self, camera: str, update_type: CameraConfigUpdateEnum, updated_config: Any
     ) -> None:
         if update_type == CameraConfigUpdateEnum.add:
-            shared = self.config.cameras.setdefault(camera, updated_config)
-            self.camera_configs[camera] = shared
+            assert self.config is not None
+            self.camera_configs[camera] = self.config.cameras.setdefault(
+                camera, updated_config
+            )
             return
-        elif update_type == CameraConfigUpdateEnum.remove:
+        if update_type == CameraConfigUpdateEnum.remove:
+            assert self.config is not None
             self.config.cameras.pop(camera, None)
             self.config.drop_camera_model(camera)
             self.camera_configs.pop(camera, None)
             return
 
         config = self.camera_configs.get(camera)
-
         if not config:
             return
 
-        if update_type == CameraConfigUpdateEnum.audio:
-            config.audio = updated_config
+        if update_type in _DIRECT_UPDATE_ATTRS:
+            setattr(config, update_type.name, updated_config)
+        elif (nested := _NESTED_UPDATE_PATHS.get(update_type)) is not None:
+            setattr(getattr(config, nested[0]), nested[1], updated_config)
         elif update_type == CameraConfigUpdateEnum.ffmpeg:
             config.ffmpeg = updated_config
             config.recreate_ffmpeg_cmds()
-        elif update_type == CameraConfigUpdateEnum.audio_transcription:
-            config.audio_transcription = updated_config
-        elif update_type == CameraConfigUpdateEnum.birdseye:
-            config.birdseye = updated_config
-        elif update_type == CameraConfigUpdateEnum.detect:
-            config.detect = updated_config
-        elif update_type == CameraConfigUpdateEnum.enabled:
-            config.enabled = updated_config
-        elif update_type == CameraConfigUpdateEnum.object_genai:
-            config.objects.genai = updated_config
-        elif update_type == CameraConfigUpdateEnum.live:
-            config.live = updated_config
-        elif update_type == CameraConfigUpdateEnum.motion:
-            config.motion = updated_config
-        elif update_type == CameraConfigUpdateEnum.notifications:
-            config.notifications = updated_config
-        elif update_type == CameraConfigUpdateEnum.objects:
-            config.objects = updated_config
         elif update_type == CameraConfigUpdateEnum.record:
-            old_enabled_in_config = config.record.enabled_in_config
-            old_sub_enabled = config.record.sub.enabled
+            recreate = (
+                config.record.enabled_in_config != updated_config.enabled_in_config
+                or config.record.sub.enabled != updated_config.sub.enabled
+            )
             config.record = updated_config
-            # the record and record_sub ffmpeg outputs are gated on these
-            if (
-                old_enabled_in_config != updated_config.enabled_in_config
-                or old_sub_enabled != updated_config.sub.enabled
-            ):
+            if recreate:
                 config.recreate_ffmpeg_cmds()
-        elif update_type == CameraConfigUpdateEnum.review:
-            config.review = updated_config
-        elif update_type == CameraConfigUpdateEnum.review_genai:
-            config.review.genai = updated_config
-        elif update_type == CameraConfigUpdateEnum.semantic_search:
-            config.semantic_search = updated_config
-        elif update_type == CameraConfigUpdateEnum.face_recognition:
-            config.face_recognition = updated_config
-        elif update_type == CameraConfigUpdateEnum.lpr:
-            config.lpr = updated_config
-        elif update_type == CameraConfigUpdateEnum.snapshots:
-            config.snapshots = updated_config
-        elif update_type == CameraConfigUpdateEnum.onvif:
-            config.onvif = updated_config
-        elif update_type == CameraConfigUpdateEnum.autotracking:
-            config.onvif.autotracking = updated_config
-        elif update_type == CameraConfigUpdateEnum.timestamp_style:
-            config.timestamp_style = updated_config
-        elif update_type == CameraConfigUpdateEnum.zones:
-            config.zones = updated_config
 
     def check_for_updates(self) -> dict[str, list[str]]:
         updated_topics: dict[str, list[str]] = {}
-
-        # get all updates available
         while True:
             update_topic, update_config = self.subscriber.check_for_update()
-
             if update_topic is None or update_config is None:
                 break
 
             _, _, camera, raw_type = update_topic.split("/")
             update_type = CameraConfigUpdateEnum[raw_type]
-
             if update_type in self.topics:
-                if update_type.name in updated_topics:
-                    updated_topics[update_type.name].append(camera)
-                else:
-                    updated_topics[update_type.name] = [camera]
-
+                updated_topics.setdefault(update_type.name, []).append(camera)
                 self.__update_config(camera, update_type, update_config)
 
         return updated_topics

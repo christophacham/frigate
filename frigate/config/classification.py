@@ -1,8 +1,8 @@
 from enum import Enum
 
-from pydantic import ConfigDict, Field, field_validator
+from pydantic import Field, field_validator
 
-from .base import FrigateBaseModel
+from .base import FrigateBaseModel, coerce_enum_or_str
 
 __all__ = [
     "AudioTranscriptionModelEnum",
@@ -51,6 +51,48 @@ class ObjectClassificationType(str, Enum):
     attribute = "attribute"
 
 
+def _device_override_field():
+    return Field(
+        default=None,
+        title="Device",
+        description="This is an override, to target a specific device. See https://onnxruntime.ai/docs/execution-providers/ for more information",
+    )
+
+
+def _live_transcription_field():
+    return Field(
+        default=False,
+        title="Live transcription",
+        description="Enable streaming live transcription for audio as it is received.",
+    )
+
+
+def _face_min_area_field():
+    return Field(
+        default=750,
+        title="Minimum face area",
+        description="Minimum area (pixels) of a detected face box required to attempt recognition.",
+    )
+
+
+def _lpr_min_area_field():
+    return Field(
+        default=1000,
+        title="Minimum plate area",
+        description="Minimum plate area (pixels) required to attempt recognition.",
+    )
+
+
+def _lpr_enhancement_field():
+    return Field(
+        default=0,
+        title="Enhancement level",
+        description="Enhancement level (0-10) to apply to plate crops prior to OCR; higher values may not always improve results, levels above 5 may only work with night time plates and should be used with caution.",
+        ge=0,
+        le=10,
+    )
+
+
 class AudioTranscriptionConfig(FrigateBaseModel):
     enabled: bool = Field(
         default=False,
@@ -67,26 +109,6 @@ class AudioTranscriptionConfig(FrigateBaseModel):
         title="Audio transcription model or GenAI provider name",
         description="The transcription backend: 'whisper' for Frigate's built-in local models, or the name of a GenAI provider with the transcribe role.",
     )
-
-    @field_validator("model", mode="before")
-    @classmethod
-    def coerce_model_enum(cls, v):
-        # An absent value ("model:" with nothing after it, or an explicit null)
-        # means unspecified, so fall back to the built-in backend. Left as None
-        # it would pass the GenAI-provider validation, which only inspects
-        # strings, and then be treated as a provider name that resolves to no
-        # client, turning transcription into a silent no-op.
-        if v is None or (isinstance(v, str) and not v.strip()):
-            return AudioTranscriptionModelEnum.whisper
-
-        if isinstance(v, str):
-            try:
-                return AudioTranscriptionModelEnum(v)
-            except ValueError:
-                return v
-
-        return v
-
     device: EnrichmentsDeviceEnum = Field(
         default=EnrichmentsDeviceEnum.CPU,
         title="Transcription device",
@@ -97,11 +119,16 @@ class AudioTranscriptionConfig(FrigateBaseModel):
         title="Model size",
         description="Model size to use for offline audio event transcription.",
     )
-    live_enabled: bool | None = Field(
-        default=False,
-        title="Live transcription",
-        description="Enable streaming live transcription for audio as it is received.",
-    )
+    live_enabled: bool | None = _live_transcription_field()
+
+    @field_validator("model", mode="before")
+    @classmethod
+    def coerce_model_enum(cls, v):
+        return coerce_enum_or_str(
+            v,
+            AudioTranscriptionModelEnum,
+            default_when_empty=AudioTranscriptionModelEnum.whisper,
+        )
 
 
 class BirdClassificationConfig(FrigateBaseModel):
@@ -212,27 +239,17 @@ class SemanticSearchConfig(FrigateBaseModel):
         title="Semantic search model or GenAI provider name",
         description="The embeddings model to use for semantic search (for example 'jinav1'), or the name of a GenAI provider with the embeddings role.",
     )
-
-    @field_validator("model", mode="before")
-    @classmethod
-    def coerce_model_enum(cls, v):
-        if isinstance(v, str):
-            try:
-                return SemanticSearchModelEnum(v)
-            except ValueError:
-                return v
-        return v
-
     model_size: ModelSizeEnum = Field(
         default=ModelSizeEnum.small,
         title="Model size",
         description="Select model size; 'small' runs on CPU and 'large' typically requires GPU.",
     )
-    device: str | None = Field(
-        default=None,
-        title="Device",
-        description="This is an override, to target a specific device. See https://onnxruntime.ai/docs/execution-providers/ for more information",
-    )
+    device: str | None = _device_override_field()
+
+    @field_validator("model", mode="before")
+    @classmethod
+    def coerce_model_enum(cls, v):
+        return coerce_enum_or_str(v, SemanticSearchModelEnum)
 
 
 class TriggerConfig(FrigateBaseModel):
@@ -268,8 +285,6 @@ class TriggerConfig(FrigateBaseModel):
         description="List of actions to execute when trigger matches (notification, sub_label, attribute).",
     )
 
-    model_config = ConfigDict(extra="forbid", protected_namespaces=())
-
 
 class CameraSemanticSearchConfig(FrigateBaseModel):
     triggers: dict[str, TriggerConfig] = Field(
@@ -277,8 +292,6 @@ class CameraSemanticSearchConfig(FrigateBaseModel):
         title="Triggers",
         description="Actions and matching criteria for camera-specific semantic search triggers.",
     )
-
-    model_config = ConfigDict(extra="forbid", protected_namespaces=())
 
 
 class FaceRecognitionConfig(FrigateBaseModel):
@@ -313,11 +326,7 @@ class FaceRecognitionConfig(FrigateBaseModel):
         gt=0.0,
         le=1.0,
     )
-    min_area: int = Field(
-        default=750,
-        title="Minimum face area",
-        description="Minimum area (pixels) of a detected face box required to attempt recognition.",
-    )
+    min_area: int = _face_min_area_field()
     min_faces: int = Field(
         default=1,
         gt=0,
@@ -336,11 +345,7 @@ class FaceRecognitionConfig(FrigateBaseModel):
         title="Blur confidence filter",
         description="Adjust confidence scores based on image blur to reduce false positives for poor quality faces.",
     )
-    device: str | None = Field(
-        default=None,
-        title="Device",
-        description="This is an override, to target a specific device. See https://onnxruntime.ai/docs/execution-providers/ for more information",
-    )
+    device: str | None = _device_override_field()
 
 
 class CameraFaceRecognitionConfig(FrigateBaseModel):
@@ -349,13 +354,7 @@ class CameraFaceRecognitionConfig(FrigateBaseModel):
         title="Enable face recognition",
         description="Enable or disable face recognition.",
     )
-    min_area: int = Field(
-        default=750,
-        title="Minimum face area",
-        description="Minimum area (pixels) of a detected face box required to attempt recognition.",
-    )
-
-    model_config = ConfigDict(extra="forbid", protected_namespaces=())
+    min_area: int = _face_min_area_field()
 
 
 class ReplaceRule(FrigateBaseModel):
@@ -381,11 +380,7 @@ class LicensePlateRecognitionConfig(FrigateBaseModel):
         gt=0.0,
         le=1.0,
     )
-    min_area: int = Field(
-        default=1000,
-        title="Minimum plate area",
-        description="Minimum plate area (pixels) required to attempt recognition.",
-    )
+    min_area: int = _lpr_min_area_field()
     recognition_threshold: float = Field(
         default=0.9,
         title="Recognition threshold",
@@ -414,23 +409,13 @@ class LicensePlateRecognitionConfig(FrigateBaseModel):
         title="Known plates",
         description="List of plates or regexes to specially track or alert on.",
     )
-    enhancement: int = Field(
-        default=0,
-        title="Enhancement level",
-        description="Enhancement level (0-10) to apply to plate crops prior to OCR; higher values may not always improve results, levels above 5 may only work with night time plates and should be used with caution.",
-        ge=0,
-        le=10,
-    )
+    enhancement: int = _lpr_enhancement_field()
     debug_save_plates: bool = Field(
         default=False,
         title="Save debug plates",
         description="Save plate crop images for debugging LPR performance.",
     )
-    device: str | None = Field(
-        default=None,
-        title="Device",
-        description="This is an override, to target a specific device. See https://onnxruntime.ai/docs/execution-providers/ for more information",
-    )
+    device: str | None = _device_override_field()
     replace_rules: list[ReplaceRule] = Field(
         default_factory=list,
         title="Replacement rules",
@@ -450,20 +435,8 @@ class CameraLicensePlateRecognitionConfig(FrigateBaseModel):
         description="Time in seconds after which an unseen plate is expired from the tracker (for dedicated LPR cameras only).",
         gt=0,
     )
-    min_area: int = Field(
-        default=1000,
-        title="Minimum plate area",
-        description="Minimum plate area (pixels) required to attempt recognition.",
-    )
-    enhancement: int = Field(
-        default=0,
-        title="Enhancement level",
-        description="Enhancement level (0-10) to apply to plate crops prior to OCR; higher values may not always improve results, levels above 5 may only work with night time plates and should be used with caution.",
-        ge=0,
-        le=10,
-    )
-
-    model_config = ConfigDict(extra="forbid", protected_namespaces=())
+    min_area: int = _lpr_min_area_field()
+    enhancement: int = _lpr_enhancement_field()
 
 
 class CameraAudioTranscriptionConfig(FrigateBaseModel):
@@ -475,10 +448,4 @@ class CameraAudioTranscriptionConfig(FrigateBaseModel):
     enabled_in_config: bool | None = Field(
         default=None, title="Original transcription state"
     )
-    live_enabled: bool | None = Field(
-        default=False,
-        title="Live transcription",
-        description="Enable streaming live transcription for audio as it is received.",
-    )
-
-    model_config = ConfigDict(extra="forbid", protected_namespaces=())
+    live_enabled: bool | None = _live_transcription_field()

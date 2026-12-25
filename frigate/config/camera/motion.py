@@ -1,14 +1,12 @@
-from typing import Any
+from pydantic import Field
 
-from pydantic import Field, field_serializer
-
-from ..base import FrigateBaseModel
+from ..base import FrigateBaseModel, MaskSerializationMixin
 from .mask import MotionMaskConfig
 
 __all__ = ["MotionConfig"]
 
 
-class MotionConfig(FrigateBaseModel):
+class MotionConfig(MaskSerializationMixin, FrigateBaseModel):
     enabled: bool = Field(
         default=True,
         title="Enable motion detection",
@@ -78,13 +76,3 @@ class MotionConfig(FrigateBaseModel):
     raw_mask: dict[str, MotionMaskConfig | None] = Field(
         default_factory=dict, exclude=True
     )
-
-    @field_serializer("mask", when_used="json")
-    def serialize_mask(self, value: Any, info):
-        if self.raw_mask:
-            return self.raw_mask
-        return value
-
-    @field_serializer("raw_mask", when_used="json")
-    def serialize_raw_mask(self, value: Any, info):
-        return None

@@ -24,7 +24,7 @@ from frigate.config.camera.updater import (
     CameraConfigUpdatePublisher,
     CameraConfigUpdateTopic,
 )
-from frigate.config.config import RuntimeFilterConfig, RuntimeMotionConfig
+from frigate.config.config import RuntimeMotionConfig
 from frigate.config.profile_manager import ProfileManager
 from frigate.const import (
     CLEAR_ONGOING_REVIEW_SEGMENTS,
@@ -1290,25 +1290,11 @@ class Dispatcher:
             logger.error(f"Unknown object mask: {mask_name}")
             return
 
-        # Recreate RuntimeFilterConfig for each object filter to update rasterized_mask
-        for object_name, filter_config in object_settings.filters.items():
-            # Merge global object masks with per-object filter masks
-            merged_mask = dict(filter_config.mask)  # Copy filter-specific masks
+        from frigate.config.runtime import rebuild_object_filters
 
-            # Add global object masks if they exist
-            if object_settings.mask:
-                for global_mask_id, global_mask_config in object_settings.mask.items():
-                    # Use a global prefix to avoid key collisions
-                    global_mask_id_prefixed = f"global_{global_mask_id}"
-                    merged_mask[global_mask_id_prefixed] = global_mask_config
-
-            object_settings.filters[object_name] = RuntimeFilterConfig(
-                frame_shape=self.config.cameras[camera_name].frame_shape,
-                mask=merged_mask,
-                **filter_config.model_dump(
-                    exclude_unset=True, exclude={"mask", "raw_mask"}
-                ),
-            )
+        rebuild_object_filters(
+            object_settings, self.config.cameras[camera_name].frame_shape
+        )
 
         # Update the dispatcher's own config
         self.config.cameras[camera_name].objects = object_settings

@@ -9,6 +9,7 @@ from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
 from py_vapid import Vapid01, utils
 
+from frigate.api.api_util import api_error, api_ok
 from frigate.api.auth import allow_any_authenticated
 from frigate.api.defs.tags import Tags
 from frigate.comms.webpush import validate_push_endpoint
@@ -25,13 +26,10 @@ def _validate_subscription(sub: Any) -> str | None:
     if not isinstance(sub, dict):
         return "subscription must be an object"
 
-    reason = validate_push_endpoint(sub.get("endpoint"))
-
-    if reason:
+    if reason := validate_push_endpoint(sub.get("endpoint")):
         return reason
 
     keys = sub.get("keys")
-
     if not isinstance(keys, dict):
         return "subscription must include keys"
 
@@ -39,7 +37,6 @@ def _validate_subscription(sub: Any) -> str | None:
     # user rather than just this registration
     for name in ("p256dh", "auth"):
         value = keys.get(name)
-
         if not isinstance(value, str) or not value:
             return f"subscription keys must include {name}"
 
@@ -56,15 +53,11 @@ def _validate_subscription(sub: Any) -> str | None:
 )
 def get_vapid_pub_key(request: Request):
     config = request.app.frigate_config
-    notifications_enabled = config.notifications.enabled
-    camera_notifications_enabled = [
-        c for c in config.cameras.values() if c.enabled and c.notifications.enabled
-    ]
-    if not (notifications_enabled or camera_notifications_enabled):
-        return JSONResponse(
-            content=({"success": False, "message": "Notifications are not enabled."}),
-            status_code=400,
-        )
+    if not (
+        config.notifications.enabled
+        or any(c.enabled and c.notifications.enabled for c in config.cameras.values())
+    ):
+        return api_error("Notifications are not enabled.")
 
     key = Vapid01.from_file(os.path.join(CONFIG_DIR, "notifications.pem"))
     raw_pub = key.public_key.public_bytes(
@@ -82,48 +75,30 @@ def get_vapid_pub_key(request: Request):
     """,
 )
 def register_notifications(request: Request, body: dict = None):
-    if request.app.frigate_config.auth.enabled:
-        # FIXME: For FastAPI the remote-user is not being populated
-        username = request.headers.get("remote-user") or "admin"
-    else:
-        username = "admin"
-
-    json: dict[str, Any] = body or {}
-    sub = json.get("sub")
-
+    username = (
+        (request.headers.get("remote-user") or "admin")
+        if request.app.frigate_config.auth.enabled
+        else "admin"
+    )
+    sub = (body or {}).get("sub")
     if not sub:
-        return JSONResponse(
-            content={"success": False, "message": "Subscription must be provided."},
-            status_code=400,
-        )
+        return api_error("Subscription must be provided.")
 
-    reason = _validate_subscription(sub)
-
-    if reason:
+    if reason := _validate_subscription(sub):
         logger.warning(
             "Rejected notification registration for %s: %s", username, reason
         )
-        return JSONResponse(
-            content={"success": False, "message": f"Invalid subscription: {reason}"},
-            status_code=400,
-        )
+        return api_error(f"Invalid subscription: {reason}")
 
     updated = (
         User.update(notification_tokens=User.notification_tokens.append(sub))
         .where(User.username == username)
         .execute()
     )
-
     if not updated:
         logger.warning(
             "Rejected notification registration for unknown user %s", username
         )
-        return JSONResponse(
-            content=({"success": False, "message": "Could not find user."}),
-            status_code=404,
-        )
+        return api_error("Could not find user.", 404)
 
-    return JSONResponse(
-        content=({"success": True, "message": "Successfully saved token."}),
-        status_code=200,
-    )
+    return api_ok("Successfully saved token.")

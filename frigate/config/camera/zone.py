@@ -4,6 +4,7 @@ import logging
 import numpy as np
 from pydantic import BaseModel, Field, PrivateAttr, field_validator, model_validator
 
+from ..base import StrOrStrList, format_friendly_name, parse_float_str_list
 from .objects import FilterConfig
 
 __all__ = ["ZoneConfig"]
@@ -57,7 +58,7 @@ class ZoneConfig(BaseModel):
         title="Minimum speed",
         description="Minimum speed (in real-world units if distances are set) required for an object to be considered present in the zone. Used for speed-based zone triggers.",
     )
-    objects: str | list[str] = Field(
+    objects: StrOrStrList = Field(
         default_factory=list,
         title="Trigger objects",
         description="List of object types (from labelmap) that can trigger this zone. Can be a string or a list of strings. If empty, all objects are considered.",
@@ -74,36 +75,13 @@ class ZoneConfig(BaseModel):
         return self._contour
 
     def get_formatted_name(self, zone_name: str) -> str:
-        """Return the friendly name if set, otherwise return a formatted version of the zone name."""
-        if self.friendly_name:
-            return self.friendly_name
-        return zone_name.replace("_", " ").title()
-
-    @field_validator("objects", mode="before")
-    @classmethod
-    def validate_objects(cls, v):
-        if isinstance(v, str) and "," not in v:
-            return [v]
-
-        return v
+        """Return friendly_name if set, otherwise a formatted zone name."""
+        return format_friendly_name(self.friendly_name, zone_name)
 
     @field_validator("distances", mode="before")
     @classmethod
     def validate_distances(cls, v):
-        if v is None:
-            return None
-
-        if isinstance(v, str):
-            distances = list(map(str, map(float, v.split(","))))
-        elif isinstance(v, list):
-            distances = [str(float(val)) for val in v]
-        else:
-            raise ValueError("Invalid type for distances")
-
-        if len(distances) != 4:
-            raise ValueError("distances must have exactly 4 values")
-
-        return distances
+        return parse_float_str_list(v, 4, "distances")
 
     @model_validator(mode="after")
     def check_loitering_time_constraints(self):
@@ -117,72 +95,37 @@ class ZoneConfig(BaseModel):
 
     def __init__(self, **config):
         super().__init__(**config)
-
         self._color = config.get("color", (0, 0, 0))
         self._contour = config.get("contour", np.array([]))
 
-    def generate_contour(self, frame_shape: tuple[int, int]):
+    def generate_contour(self, frame_shape: tuple[int, int]) -> None:
         coordinates = self.coordinates
-
-        # masks and zones are saved as relative coordinates
-        # we know if any points are > 1 then it is using the
-        # old native resolution coordinates
         if isinstance(coordinates, list):
-            try:
-                explicit = any(float(p.split(",")[0]) > 1.0 for p in coordinates)
-                self._contour = np.array(
-                    [
-                        (
-                            [int(p.split(",")[0]), int(p.split(",")[1])]
-                            if explicit
-                            else [
-                                int(float(p.split(",")[0]) * frame_shape[1]),
-                                int(float(p.split(",")[1]) * frame_shape[0]),
-                            ]
-                        )
-                        for p in coordinates
-                    ]
-                )
-            except ValueError:
-                raise ValueError(
-                    f"Invalid coordinates found in configuration file. Coordinates must be relative (between 0-1): {coordinates}"
-                ) from None
-
-            if explicit:
-                self.coordinates = ",".join(
-                    [
-                        f"{round(int(p.split(',')[0]) / frame_shape[1], 3)},{round(int(p.split(',')[1]) / frame_shape[0], 3)}"
-                        for p in coordinates
-                    ]
-                )
+            pairs = [tuple(p.split(",")[:2]) for p in coordinates]
         elif isinstance(coordinates, str):
-            points = coordinates.split(",")
-            try:
-                explicit = any(float(p) > 1.0 for p in points)
-                self._contour = np.array(
-                    [
-                        (
-                            [int(points[i]), int(points[i + 1])]
-                            if explicit
-                            else [
-                                int(float(points[i]) * frame_shape[1]),
-                                int(float(points[i + 1]) * frame_shape[0]),
-                            ]
-                        )
-                        for i in range(0, len(points), 2)
-                    ]
-                )
-            except ValueError:
-                raise ValueError(
-                    f"Invalid coordinates found in configuration file. Coordinates must be relative (between 0-1): {coordinates}"
-                ) from None
-
-            if explicit:
-                self.coordinates = ",".join(
-                    [
-                        f"{round(int(points[i]) / frame_shape[1], 3)},{round(int(points[i + 1]) / frame_shape[0], 3)}"
-                        for i in range(0, len(points), 2)
-                    ]
-                )
+            pts = coordinates.split(",")
+            pairs = [(pts[i], pts[i + 1]) for i in range(0, len(pts), 2)]
         else:
             self._contour = np.array([])
+            return
+
+        h, w = frame_shape
+        try:
+            explicit = any(float(c) > 1.0 for pair in pairs for c in pair)
+            self._contour = np.array(
+                [
+                    [int(x), int(y)]
+                    if explicit
+                    else [int(float(x) * w), int(float(y) * h)]
+                    for x, y in pairs
+                ]
+            )
+        except ValueError:
+            raise ValueError(
+                f"Invalid coordinates found in configuration file. Coordinates must be relative (between 0-1): {coordinates}"
+            ) from None
+
+        if explicit:
+            self.coordinates = ",".join(
+                f"{round(int(x) / w, 3)},{round(int(y) / h, 3)}" for x, y in pairs
+            )

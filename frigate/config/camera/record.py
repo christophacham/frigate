@@ -194,52 +194,42 @@ class RecordConfig(FrigateBaseModel):
 
     def stream_enabled(self, stream_type: str) -> bool:
         """Whether the given record stream type should currently be recording."""
-        if stream_type == STREAM_TYPE_SUB:
-            return self.enabled and self.sub.enabled
-
-        return self.enabled
+        return self.enabled and (
+            self.sub.enabled if stream_type == STREAM_TYPE_SUB else True
+        )
 
     @property
     def effective_alert_days(self) -> float:
-        """Alert retention extended to the sub stream window when sub is enabled.
-
-        Review items and tracked objects must stay visible for as long as
-        either stream still has recordings.
-        """
-        if self.sub.enabled:
-            return max(self.alerts.retain.days, self.sub.alerts.days)
-        return self.alerts.retain.days
+        """Alert retention extended to the sub stream window when sub is enabled."""
+        return (
+            max(self.alerts.retain.days, self.sub.alerts.days)
+            if self.sub.enabled
+            else self.alerts.retain.days
+        )
 
     @property
     def effective_detection_days(self) -> float:
         """Detection retention extended to the sub window when sub is enabled."""
-        if self.sub.enabled:
-            return max(self.detections.retain.days, self.sub.detections.days)
-        return self.detections.retain.days
+        return (
+            max(self.detections.retain.days, self.sub.detections.days)
+            if self.sub.enabled
+            else self.detections.retain.days
+        )
 
     @property
     def event_pre_capture(self) -> int:
-        return max(
-            self.alerts.pre_capture,
-            self.detections.pre_capture,
-        )
+        return max(self.alerts.pre_capture, self.detections.pre_capture)
 
     @property
     def event_post_capture(self) -> int:
-        """Largest post-capture window used to fetch candidate reviews."""
-        return max(
-            self.alerts.post_capture,
-            self.detections.post_capture,
-        )
+        return max(self.alerts.post_capture, self.detections.post_capture)
 
     def get_review_pre_capture(self, severity: SeverityEnum) -> int:
-        if severity == SeverityEnum.alert:
-            return self.alerts.pre_capture
-        else:
-            return self.detections.pre_capture
+        return (
+            self.alerts if severity == SeverityEnum.alert else self.detections
+        ).pre_capture
 
     def get_review_post_capture(self, severity: SeverityEnum) -> int:
-        if severity == SeverityEnum.alert:
-            return self.alerts.post_capture
-        else:
-            return self.detections.post_capture
+        return (
+            self.alerts if severity == SeverityEnum.alert else self.detections
+        ).post_capture

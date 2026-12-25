@@ -24,17 +24,41 @@ def get_normalized_tz_name(tz_name: str) -> str:
     raise ValueError(f"Unknown timezone: {tz_name}")
 
 
+def offset_to_sqlite_modifiers(seconds_offset: float) -> tuple[str, str]:
+    """Convert a UTC offset in seconds to SQLite datetime modifier strings."""
+    hours_offset = int(seconds_offset / 60 / 60)
+    minutes_offset = int(seconds_offset / 60 - hours_offset * 60)
+    return f"{hours_offset} hour", f"{minutes_offset} minute"
+
+
 def get_tz_modifiers(tz_name: str) -> tuple[str, str, float]:
     seconds_offset = (
         datetime.datetime.now(ZoneInfo(get_normalized_tz_name(tz_name)))
         .utcoffset()
         .total_seconds()
     )
-    hours_offset = int(seconds_offset / 60 / 60)
-    minutes_offset = int(seconds_offset / 60 - hours_offset * 60)
-    hour_modifier = f"{hours_offset} hour"
-    minute_modifier = f"{minutes_offset} minute"
+    hour_modifier, minute_modifier = offset_to_sqlite_modifiers(seconds_offset)
     return hour_modifier, minute_modifier, seconds_offset
+
+
+def hour_to_utc_range(
+    year_month: str, day: int, hour: int, tz_name: str
+) -> tuple[float, float]:
+    """Return the (start_ts, end_ts) UTC Unix range for one local hour."""
+    parts = year_month.split("-")
+    offset = datetime.datetime.now(
+        ZoneInfo(get_normalized_tz_name(tz_name.replace(",", "/")))
+    ).utcoffset()
+    start_date = (
+        datetime.datetime(
+            int(parts[0]), int(parts[1]), int(day), int(hour), tzinfo=datetime.UTC
+        )
+        - offset
+    )
+    end_date = (
+        start_date + datetime.timedelta(hours=1) - datetime.timedelta(milliseconds=1)
+    )
+    return start_date.timestamp(), end_date.timestamp()
 
 
 def get_tomorrow_at_time(hour: int) -> datetime.datetime:

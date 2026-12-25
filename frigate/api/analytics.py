@@ -1,15 +1,11 @@
 """Analytics APIs."""
 
-import logging
-
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
 
 from frigate.analytics.report import preview_report
 from frigate.api.auth import require_role
 from frigate.api.defs.tags import Tags
-
-logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=[Tags.analytics])
 

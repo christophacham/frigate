@@ -367,7 +367,7 @@ def generate_exports():
 
 def generate_cases():
     """Generate ExportCaseModel[] validated against Pydantic + Peewee."""
-    from frigate.api.defs.response.export_case_response import ExportCaseModel
+    from frigate.api.defs.response.export_response import ExportCaseModel
 
     cases = [
         ExportCaseModel(

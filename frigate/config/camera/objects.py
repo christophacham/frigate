@@ -1,8 +1,6 @@
-from typing import Any
+from pydantic import Field, PrivateAttr
 
-from pydantic import Field, PrivateAttr, field_serializer, field_validator
-
-from ..base import FrigateBaseModel
+from ..base import FrigateBaseModel, MaskSerializationMixin, StrOrStrList
 from .mask import ObjectMaskConfig
 
 __all__ = ["ObjectConfig", "GenAIObjectConfig", "FilterConfig"]
@@ -11,7 +9,7 @@ __all__ = ["ObjectConfig", "GenAIObjectConfig", "FilterConfig"]
 DEFAULT_TRACKED_OBJECTS = ["person"]
 
 
-class FilterConfig(FrigateBaseModel):
+class FilterConfig(MaskSerializationMixin, FrigateBaseModel):
     min_area: int | float = Field(
         default=0,
         title="Minimum object area",
@@ -50,16 +48,6 @@ class FilterConfig(FrigateBaseModel):
     raw_mask: dict[str, ObjectMaskConfig | None] = Field(
         default_factory=dict, exclude=True
     )
-
-    @field_serializer("mask", when_used="json")
-    def serialize_mask(self, value: Any, info):
-        if self.raw_mask:
-            return self.raw_mask
-        return value
-
-    @field_serializer("raw_mask", when_used="json")
-    def serialize_raw_mask(self, value: Any, info):
-        return None
 
 
 class GenAIObjectTriggerConfig(FrigateBaseModel):
@@ -103,7 +91,7 @@ class GenAIObjectConfig(FrigateBaseModel):
         title="GenAI objects",
         description="List of object labels to send to GenAI by default.",
     )
-    required_zones: str | list[str] = Field(
+    required_zones: StrOrStrList = Field(
         default_factory=list,
         title="Required zones",
         description="Zones that must be entered for objects to qualify for GenAI description generation.",
@@ -124,16 +112,8 @@ class GenAIObjectConfig(FrigateBaseModel):
         description="Indicates whether GenAI was enabled in the original static config.",
     )
 
-    @field_validator("required_zones", mode="before")
-    @classmethod
-    def validate_required_zones(cls, v):
-        if isinstance(v, str) and "," not in v:
-            return [v]
 
-        return v
-
-
-class ObjectConfig(FrigateBaseModel):
+class ObjectConfig(MaskSerializationMixin, FrigateBaseModel):
     track: list[str] = Field(
         default=DEFAULT_TRACKED_OBJECTS,
         title="Objects to track",
@@ -174,13 +154,3 @@ class ObjectConfig(FrigateBaseModel):
             enabled_labels.update(camera.objects.track)
 
         self._all_objects = list(enabled_labels)
-
-    @field_serializer("mask", when_used="json")
-    def serialize_mask(self, value: Any, info):
-        if self.raw_mask:
-            return self.raw_mask
-        return value
-
-    @field_serializer("raw_mask", when_used="json")
-    def serialize_raw_mask(self, value: Any, info):
-        return None

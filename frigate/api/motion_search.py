@@ -1,25 +1,24 @@
 """Motion search API for detecting changes within a region of interest."""
 
-import logging
 from typing import Any
 
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
+from frigate.api.api_util import api_error, api_ok
 from frigate.api.auth import require_camera_access
 from frigate.api.defs.tags import Tags
 from frigate.config import FrigateConfig
 from frigate.jobs.motion_search import (
     MotionSearchCapacityError,
+    MotionSearchJob,
     MotionSearchUserBusyError,
     cancel_motion_search_job,
     get_motion_search_job,
     start_motion_search_job,
 )
 from frigate.types import JobStatusTypesEnum
-
-logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=[Tags.motion_search])
 
@@ -112,6 +111,17 @@ def _per_user_identity(request: Request, config: FrigateConfig) -> str | None:
     return None
 
 
+def _get_camera_job_or_error(
+    request: Request, camera_name: str, job_id: str
+) -> tuple[MotionSearchJob | None, JSONResponse | None]:
+    if camera_name not in request.app.frigate_config.cameras:
+        return None, api_error(f"Camera {camera_name} not found", 404)
+    job = get_motion_search_job(job_id)
+    if not job or job.camera != camera_name:
+        return None, api_error("Job not found", 404)
+    return job, None
+
+
 @router.post(
     "/{camera_name}/search/motion",
     response_model=MotionSearchStartResponse,
@@ -128,32 +138,12 @@ async def start_motion_search(
 ):
     """Start an async motion search job."""
     config = request.app.frigate_config
-
     if camera_name not in config.cameras:
-        return JSONResponse(
-            content={"success": False, "message": f"Camera {camera_name} not found"},
-            status_code=404,
-        )
-
-    # Validate polygon has at least 3 points
+        return api_error(f"Camera {camera_name} not found", 404)
     if len(body.polygon_points) < 3:
-        return JSONResponse(
-            content={
-                "success": False,
-                "message": "Polygon must have at least 3 points",
-            },
-            status_code=400,
-        )
-
-    # Validate time range
+        return api_error("Polygon must have at least 3 points")
     if body.start_time >= body.end_time:
-        return JSONResponse(
-            content={
-                "success": False,
-                "message": "Start time must be before end time",
-            },
-            status_code=400,
-        )
+        return api_error("Start time must be before end time")
 
     try:
         job_id = start_motion_search_job(
@@ -169,29 +159,11 @@ async def start_motion_search(
             username=_per_user_identity(request, config),
         )
     except MotionSearchUserBusyError:
-        return JSONResponse(
-            content={
-                "success": False,
-                "message": "A motion search is already running for this user",
-            },
-            status_code=409,
-        )
+        return api_error("A motion search is already running for this user", 409)
     except MotionSearchCapacityError:
-        return JSONResponse(
-            content={
-                "success": False,
-                "message": "Too many motion searches are running",
-            },
-            status_code=429,
-        )
+        return api_error("Too many motion searches are running", 429)
 
-    return JSONResponse(
-        content={
-            "success": True,
-            "message": "Search job started",
-            "job_id": job_id,
-        }
-    )
+    return api_ok("Search job started", job_id=job_id)
 
 
 @router.get(
@@ -207,24 +179,11 @@ async def get_motion_search_status_endpoint(
     job_id: str,
 ):
     """Get the status of a motion search job."""
-    config = request.app.frigate_config
-
-    if camera_name not in config.cameras:
-        return JSONResponse(
-            content={"success": False, "message": f"Camera {camera_name} not found"},
-            status_code=404,
-        )
-
-    job = get_motion_search_job(job_id)
-    if not job or job.camera != camera_name:
-        return JSONResponse(
-            content={"success": False, "message": "Job not found"},
-            status_code=404,
-        )
+    job, error = _get_camera_job_or_error(request, camera_name, job_id)
+    if error is not None or job is None:
+        return error
 
     api_status = job.status
-
-    # Build response content
     response_content: dict[str, Any] = {
         "success": api_status != JobStatusTypesEnum.failed,
         "status": api_status,
@@ -236,33 +195,25 @@ async def get_motion_search_status_endpoint(
     elif api_status == JobStatusTypesEnum.cancelled:
         response_content["message"] = "Search cancelled"
         response_content["total_frames_processed"] = job.total_frames_processed
-    elif api_status == JobStatusTypesEnum.success:
-        response_content["message"] = "Search complete"
+    else:
+        is_success = api_status == JobStatusTypesEnum.success
+        response_content["message"] = (
+            "Search complete" if is_success else "Job processing"
+        )
         if job.results:
             response_content["results"] = job.results.get("results", [])
             response_content["total_frames_processed"] = job.results.get(
                 "total_frames_processed", job.total_frames_processed
             )
         else:
-            response_content["results"] = []
+            if is_success:
+                response_content["results"] = []
             response_content["total_frames_processed"] = job.total_frames_processed
-    else:
-        response_content["message"] = "Job processing"
-        response_content["total_frames_processed"] = job.total_frames_processed
-        # Include partial results if available (streaming)
-        if job.results:
-            response_content["results"] = job.results.get("results", [])
-            response_content["total_frames_processed"] = job.results.get(
-                "total_frames_processed", job.total_frames_processed
-            )
 
-    # Include metrics if available
     if job.metrics:
         response_content["metrics"] = job.metrics.to_dict()
-
     response_content["scanning_timestamp"] = job.scanning_timestamp
     response_content["progress"] = job.progress
-
     return JSONResponse(content=response_content)
 
 
@@ -278,47 +229,14 @@ async def cancel_motion_search_endpoint(
     job_id: str,
 ):
     """Cancel an active motion search job."""
-    config = request.app.frigate_config
+    job, error = _get_camera_job_or_error(request, camera_name, job_id)
+    if error is not None or job is None:
+        return error
 
-    if camera_name not in config.cameras:
-        return JSONResponse(
-            content={"success": False, "message": f"Camera {camera_name} not found"},
-            status_code=404,
-        )
+    if job.status not in (JobStatusTypesEnum.queued, JobStatusTypesEnum.running):
+        return api_ok("Job already finished", status=job.status)
 
-    job = get_motion_search_job(job_id)
-    if not job or job.camera != camera_name:
-        return JSONResponse(
-            content={"success": False, "message": "Job not found"},
-            status_code=404,
-        )
+    if cancel_motion_search_job(job_id):
+        return api_ok("Search cancelled", status="cancelled")
 
-    # Check if already finished
-    api_status = job.status
-    if api_status not in (JobStatusTypesEnum.queued, JobStatusTypesEnum.running):
-        return JSONResponse(
-            content={
-                "success": True,
-                "message": "Job already finished",
-                "status": api_status,
-            }
-        )
-
-    # Request cancellation
-    cancelled = cancel_motion_search_job(job_id)
-    if cancelled:
-        return JSONResponse(
-            content={
-                "success": True,
-                "message": "Search cancelled",
-                "status": "cancelled",
-            }
-        )
-
-    return JSONResponse(
-        content={
-            "success": False,
-            "message": "Failed to cancel job",
-        },
-        status_code=500,
-    )
+    return api_error("Failed to cancel job", 500)

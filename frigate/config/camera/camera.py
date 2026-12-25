@@ -2,7 +2,7 @@ import os
 from enum import Enum
 from typing import Literal
 
-from pydantic import Field, PrivateAttr, model_validator
+from pydantic import Field, PrivateAttr
 
 from frigate.const import (
     CACHE_DIR,
@@ -22,7 +22,7 @@ from frigate.util.builtin import (
     get_ffmpeg_arg_list,
 )
 
-from ..base import FrigateBaseModel
+from ..base import FrigateBaseModel, format_friendly_name
 from ..classification import (
     CameraAudioTranscriptionConfig,
     CameraFaceRecognitionConfig,
@@ -62,20 +62,11 @@ class CameraConfig(FrigateBaseModel):
         description="Camera name is required",
         pattern=REGEX_CAMERA_NAME,
     )
-
     friendly_name: str | None = Field(
         None,
         title="Friendly name",
         description="Camera friendly name used in the Frigate UI",
     )
-
-    @model_validator(mode="before")
-    @classmethod
-    def handle_friendly_name(cls, values):
-        if isinstance(values, dict) and "friendly_name" in values:
-            pass
-        return values
-
     enabled: bool = Field(default=True, title="Enabled", description="Enabled")
 
     # Options with global fallback
@@ -190,7 +181,6 @@ class CameraConfig(FrigateBaseModel):
         title="Camera URL",
         description="URL to visit the camera directly from system page",
     )
-
     profiles: dict[str, CameraProfileConfig] = Field(
         default_factory=dict,
         title="Profiles",
@@ -208,39 +198,25 @@ class CameraConfig(FrigateBaseModel):
     )
 
     _ffmpeg_cmds: list[dict[str, list[str]]] = PrivateAttr()
-
-    # "config" when set by the user, "probed" from the stream at startup, or
-    # "default" when the probe failed and the fallback size is in use
     _detect_resolution_source: Literal["config", "probed", "default"] = PrivateAttr(
         default="config"
     )
 
     def __init__(self, **config):
-        # Set zone colors
         if "zones" in config:
             colors = generate_color_palette(len(config["zones"]))
-
             config["zones"] = {
                 name: {**z, "color": color}
                 for (name, z), color in zip(config["zones"].items(), colors)
             }
 
-        # add roles to the input if there is only one
         if len(config["ffmpeg"]["inputs"]) == 1:
-            existing_roles = config["ffmpeg"]["inputs"][0].get("roles", [])
-
+            existing = config["ffmpeg"]["inputs"][0].get("roles", [])
             config["ffmpeg"]["inputs"][0]["roles"] = [
                 "record",
                 "detect",
+                *(r for r in ("audio", "record_sub") if r in existing),
             ]
-
-            if "audio" in existing_roles:
-                config["ffmpeg"]["inputs"][0]["roles"].append("audio")
-
-            # kept so role validation can report the real problem rather than
-            # claiming the role was never assigned
-            if "record_sub" in existing_roles:
-                config["ffmpeg"]["inputs"][0]["roles"].append("record_sub")
 
         super().__init__(**config)
 
@@ -261,117 +237,77 @@ class CameraConfig(FrigateBaseModel):
         return self._detect_resolution_source
 
     def get_formatted_name(self) -> str:
-        """Return the friendly name if set, otherwise return a formatted version of the camera name."""
-        if self.friendly_name:
-            return self.friendly_name
-        return self.name.replace("_", " ").title() if self.name else ""
+        """Return friendly_name if set, otherwise a formatted camera name."""
+        return format_friendly_name(self.friendly_name, self.name)
 
-    def create_ffmpeg_cmds(self):
-        if "_ffmpeg_cmds" in self:
-            return
-        self._build_ffmpeg_cmds()
+    def create_ffmpeg_cmds(self) -> None:
+        if "_ffmpeg_cmds" not in self:
+            self.recreate_ffmpeg_cmds()
 
-    def recreate_ffmpeg_cmds(self):
-        """Force regeneration of ffmpeg commands from current config."""
-        self._build_ffmpeg_cmds()
+    def recreate_ffmpeg_cmds(self) -> None:
+        """Regenerate ffmpeg commands from current config."""
+        self._ffmpeg_cmds = [
+            {"roles": ffmpeg_input.roles, "cmd": cmd}
+            for ffmpeg_input in self.ffmpeg.inputs
+            if (cmd := self._get_ffmpeg_cmd(ffmpeg_input)) is not None
+        ]
 
-    def _build_ffmpeg_cmds(self):
-        """Build ffmpeg commands from the current ffmpeg config."""
-        ffmpeg_cmds = []
-        for ffmpeg_input in self.ffmpeg.inputs:
-            ffmpeg_cmd = self._get_ffmpeg_cmd(ffmpeg_input)
-            if ffmpeg_cmd is None:
-                continue
-
-            ffmpeg_cmds.append({"roles": ffmpeg_input.roles, "cmd": ffmpeg_cmd})
-        self._ffmpeg_cmds = ffmpeg_cmds
-
-    def _get_ffmpeg_cmd(self, ffmpeg_input: CameraInput):
-        ffmpeg_output_args = []
+    def _get_ffmpeg_cmd(self, ffmpeg_input: CameraInput) -> list[str] | None:
+        output_args: list[str] = []
         if "detect" in ffmpeg_input.roles:
             detect_args = get_ffmpeg_arg_list(self.ffmpeg.output_args.detect)
-            scale_detect_args = parse_preset_hardware_acceleration_scale(
+            scale_args = parse_preset_hardware_acceleration_scale(
                 ffmpeg_input.hwaccel_args or self.ffmpeg.hwaccel_args,
                 detect_args,
                 self.detect.fps,
                 self.detect.width,
                 self.detect.height,
             )
+            output_args = scale_args + output_args + ["pipe:"]
 
-            ffmpeg_output_args = scale_detect_args + ffmpeg_output_args + ["pipe:"]
-
-        if "record" in ffmpeg_input.roles and self.record.enabled:
-            record_args = get_ffmpeg_arg_list(
-                parse_preset_output_record(
-                    self.ffmpeg.output_args.record,
-                    self.ffmpeg.apple_compatibility,
+        record_specs = (
+            ("record", self.record.enabled, self.ffmpeg.output_args.record, ""),
+            (
+                "record_sub",
+                self.record.enabled and self.record.sub.enabled,
+                self.ffmpeg.output_args.effective_record_sub,
+                SUB_CACHE_TAG,
+            ),
+        )
+        for role, enabled, raw_output_args, cache_tag in record_specs:
+            if role in ffmpeg_input.roles and enabled:
+                record_args = get_ffmpeg_arg_list(
+                    parse_preset_output_record(
+                        raw_output_args, self.ffmpeg.apple_compatibility
+                    )
+                    or raw_output_args
                 )
-                or self.ffmpeg.output_args.record
-            )
+                seg_path = f"{os.path.join(CACHE_DIR, self.name)}{cache_tag}@{CACHE_SEGMENT_FORMAT}.mp4"
+                output_args = record_args + [seg_path] + output_args
 
-            ffmpeg_output_args = (
-                record_args
-                + [f"{os.path.join(CACHE_DIR, self.name)}@{CACHE_SEGMENT_FORMAT}.mp4"]
-                + ffmpeg_output_args
-            )
-
-        if (
-            "record_sub" in ffmpeg_input.roles
-            and self.record.enabled
-            and self.record.sub.enabled
-        ):
-            sub_output_args = self.ffmpeg.output_args.effective_record_sub
-            record_args = get_ffmpeg_arg_list(
-                parse_preset_output_record(
-                    sub_output_args,
-                    self.ffmpeg.apple_compatibility,
-                )
-                or sub_output_args
-            )
-
-            ffmpeg_output_args = (
-                record_args
-                + [
-                    f"{os.path.join(CACHE_DIR, self.name)}{SUB_CACHE_TAG}@{CACHE_SEGMENT_FORMAT}.mp4"
-                ]
-                + ffmpeg_output_args
-            )
-
-        # if there aren't any outputs enabled for this input
-        if len(ffmpeg_output_args) == 0:
+        if not output_args:
             return None
 
         global_args = get_ffmpeg_arg_list(
             ffmpeg_input.global_args or self.ffmpeg.global_args
         )
-
-        camera_arg = (
+        raw_hwaccel = ffmpeg_input.hwaccel_args or (
             self.ffmpeg.hwaccel_args if self.ffmpeg.hwaccel_args != "auto" else None
         )
         hwaccel_args = get_ffmpeg_arg_list(
             parse_preset_hardware_acceleration_decode(
-                ffmpeg_input.hwaccel_args,
+                raw_hwaccel,
                 self.detect.fps,
                 self.detect.width,
                 self.detect.height,
                 self.ffmpeg.gpu,
             )
-            or ffmpeg_input.hwaccel_args
-            or parse_preset_hardware_acceleration_decode(
-                camera_arg,
-                self.detect.fps,
-                self.detect.width,
-                self.detect.height,
-                self.ffmpeg.gpu,
-            )
-            or camera_arg
+            or raw_hwaccel
             or []
         )
+        raw_input = ffmpeg_input.input_args or self.ffmpeg.input_args
         input_args = get_ffmpeg_arg_list(
-            parse_preset_input(ffmpeg_input.input_args, self.detect.fps)
-            or ffmpeg_input.input_args
-            or parse_preset_input(self.ffmpeg.input_args, self.detect.fps)
-            or self.ffmpeg.input_args
+            parse_preset_input(raw_input, self.detect.fps) or raw_input
         )
 
         cmd = (
@@ -380,7 +316,6 @@ class CameraConfig(FrigateBaseModel):
             + (hwaccel_args if "detect" in ffmpeg_input.roles else [])
             + input_args
             + ["-i", escape_special_characters(ffmpeg_input.path)]
-            + ffmpeg_output_args
+            + output_args
         )
-
         return [part for part in cmd if part != ""]

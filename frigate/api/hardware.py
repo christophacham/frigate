@@ -1,7 +1,5 @@
 """Hardware discovery APIs."""
 
-import logging
-
 from fastapi import APIRouter, Depends
 
 from frigate.api.auth import require_role
@@ -9,16 +7,12 @@ from frigate.api.defs.tags import Tags
 from frigate.detectors.hardware import DetectionHardware, hardware_prober
 from frigate.util.hwaccel import HwaccelRecommendation, hwaccel_options
 
-logger = logging.getLogger(__name__)
-
-router = APIRouter(tags=[Tags.hardware])
-
-
-@router.get(
-    "/hardware/probe",
-    response_model=list[DetectionHardware],
-    dependencies=[Depends(require_role(["admin"]))],
+router = APIRouter(
+    tags=[Tags.hardware], dependencies=[Depends(require_role(["admin"]))]
 )
+
+
+@router.get("/hardware/probe", response_model=list[DetectionHardware])
 def probe_hardware(refresh: bool = False) -> list[DetectionHardware]:
     """Get the object detection hardware attached to this system.
 
@@ -31,11 +25,7 @@ def probe_hardware(refresh: bool = False) -> list[DetectionHardware]:
     return hardware_prober.probe(refresh=refresh)
 
 
-@router.get(
-    "/hardware/hwaccel",
-    response_model=HwaccelRecommendation,
-    dependencies=[Depends(require_role(["admin"]))],
-)
+@router.get("/hardware/hwaccel", response_model=HwaccelRecommendation)
 def hwaccel_recommendation(
     detector: str | None = None, codecs: str | None = None
 ) -> HwaccelRecommendation:

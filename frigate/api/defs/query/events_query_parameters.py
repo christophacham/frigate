@@ -1,6 +1,19 @@
 from pydantic import BaseModel, Field
 
+from frigate.events.types import RegenerateDescriptionEnum
+
 DEFAULT_TIME_RANGE = "00:00,24:00"
+
+
+def _deprecated_thumbnails_field():
+    return Field(
+        1,
+        description=(
+            "Deprecated. Thumbnail data is no longer included in the response. "
+            "Use the /api/events/:event_id/thumbnail.:extension endpoint instead."
+        ),
+        deprecated=True,
+    )
 
 
 class EventsQueryParams(BaseModel):
@@ -21,14 +34,7 @@ class EventsQueryParams(BaseModel):
     has_clip: int | None = None
     has_snapshot: int | None = None
     in_progress: int | None = None
-    include_thumbnails: int | None = Field(
-        1,
-        description=(
-            "Deprecated. Thumbnail data is no longer included in the response. "
-            "Use the /api/events/:event_id/thumbnail.:extension endpoint instead."
-        ),
-        deprecated=True,
-    )
+    include_thumbnails: int | None = _deprecated_thumbnails_field()
     min_score: float | None = None
     max_score: float | None = None
     min_speed: float | None = None
@@ -46,14 +52,7 @@ class EventsSearchQueryParams(BaseModel):
     query: str | None = None
     event_id: str | None = None
     search_type: str | None = "thumbnail"
-    include_thumbnails: int | None = Field(
-        1,
-        description=(
-            "Deprecated. Thumbnail data is no longer included in the response. "
-            "Use the /api/events/:event_id/thumbnail.:extension endpoint instead."
-        ),
-        deprecated=True,
-    )
+    include_thumbnails: int | None = _deprecated_thumbnails_field()
     limit: int | None = 50
     offset: int | None = Field(0, ge=0)
     cameras: str | None = "all"
@@ -80,3 +79,11 @@ class EventsSummaryQueryParams(BaseModel):
     timezone: str | None = "UTC"
     has_clip: int | None = None
     has_snapshot: int | None = None
+
+
+class RegenerateQueryParameters(BaseModel):
+    source: RegenerateDescriptionEnum | None = RegenerateDescriptionEnum.thumbnails
+    force: bool | None = Field(
+        default=False,
+        description="Force (re)generating the description even if GenAI is disabled for this camera.",
+    )

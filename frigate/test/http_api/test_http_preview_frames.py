@@ -26,7 +26,7 @@ class TestHttpPreviewFrames(BaseTestHttp):
         os.makedirs(self.preview_dir)
 
         for target, value in (
-            ("frigate.api.media.CACHE_DIR", self.cache_dir),
+            ("frigate.api.media_preview.CACHE_DIR", self.cache_dir),
             ("frigate.api.preview.CACHE_DIR", self.cache_dir),
             ("frigate.api.preview._preview_listing_cache", (-1.0, [])),
         ):
@@ -70,7 +70,7 @@ class TestHttpPreviewFrames(BaseTestHttp):
         result = MagicMock(returncode=0, stdout=b"GIF89a")
 
         with (
-            patch("frigate.api.media.sp.run", return_value=result) as mock_run,
+            patch("frigate.api.media_preview.sp.run", return_value=result) as mock_run,
             AuthTestClient(self.app) as client,
         ):
             response = client.get(
@@ -87,7 +87,7 @@ class TestHttpPreviewFrames(BaseTestHttp):
             return MagicMock(returncode=0)
 
         with (
-            patch("frigate.api.media.sp.run", side_effect=fake_run) as mock_run,
+            patch("frigate.api.media_preview.sp.run", side_effect=fake_run) as mock_run,
             AuthTestClient(self.app) as client,
         ):
             response = client.get(
