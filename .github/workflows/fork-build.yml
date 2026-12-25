@@ -23,18 +23,31 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v4
 
-      - name: Guard against upstream anti-AI gates returning on merge
+      - name: Guard against upstream anti-AI gates and workflows returning on merge
         run: |
-          if [ -e AI_POLICY.md ]; then
-            echo "ERROR: AI_POLICY.md must not be present in this fork."
-            exit 1
-          fi
-          if [ -e .github/workflows/pr_template_check.yml ]; then
-            echo "ERROR: .github/workflows/pr_template_check.yml must not be present in this fork."
+          for forbidden in \
+            AI_POLICY.md \
+            .github/workflows/pr_template_check.yml \
+            .github/workflows/ci.yml \
+            .github/workflows/pull_request.yml \
+            .github/workflows/release.yml \
+            .github/workflows/stale.yml
+          do
+            if [ -e "$forbidden" ]; then
+              echo "ERROR: $forbidden must not be present in this fork."
+              exit 1
+            fi
+          done
+          if [ ! -f AGENTS.md ]; then
+            echo "ERROR: AGENTS.md is missing."
             exit 1
           fi
           if grep -q "blakeblackshear/frigate/discussions/new" AGENTS.md; then
             echo "ERROR: Upstream discussion gate crept back into AGENTS.md."
+            exit 1
+          fi
+          if grep -rn "AI_POLICY.md" .github/ISSUE_TEMPLATE .github/DISCUSSION_TEMPLATE .github/pull_request_template.md; then
+            echo "ERROR: AI_POLICY.md reference crept back into GitHub templates."
             exit 1
           fi
 
@@ -66,13 +79,16 @@ jobs:
 
       - name: Verify nginx config, mypy, and backend unit tests inside image
         run: |
-          docker run --rm --entrypoint "" "${{ steps.meta.outputs.image }}:test-local" sh -c '
+          docker run --rm --entrypoint "" \
+            -v "${{ github.workspace }}/docker/main/requirements-dev.txt:/tmp/requirements-dev.txt:ro" \
+            "${{ steps.meta.outputs.image }}:test-local" sh -c '
             set -e
             cp -r /usr/local/nginx/conf /tmp/nginx_conf_test
             mkdir -p /tmp/nginx/client_body /tmp/nginx/proxy /tmp/nginx/fastcgi /tmp/nginx/uwsgi /tmp/nginx/scgi
             touch /tmp/nginx_conf_test/listen.conf /tmp/nginx_conf_test/base_path.conf
             /usr/local/nginx/sbin/nginx -t -p /usr/local/nginx -c /tmp/nginx_conf_test/nginx.conf
             cd /opt/frigate
+            pip3 install --no-cache-dir -q --break-system-packages -r /tmp/requirements-dev.txt
             python3 -u -m mypy --config-file frigate/mypy.ini frigate
             python3 -u -m unittest frigate.test.http_api.test_http_media frigate.test.http_api.test_http_preview_frames frigate.test.test_recording_coverage
           '

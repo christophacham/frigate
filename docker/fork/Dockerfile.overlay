@@ -30,7 +30,7 @@ RUN rm -rf /opt/frigate/frigate /opt/frigate/migrations /opt/frigate/web
 COPY --from=web-build /work/dist/ /opt/frigate/web/
 COPY migrations/ /opt/frigate/migrations/
 COPY frigate/ /opt/frigate/frigate/
-COPY docker/main/rootfs/usr/local/nginx/conf/nginx.conf /usr/local/nginx/conf/nginx.conf
-RUN sed -i 's/\r$//' /usr/local/nginx/conf/nginx.conf \
+COPY docker/main/rootfs/usr/local/nginx/conf/ /usr/local/nginx/conf/
+RUN sed -i 's/\r$//' /usr/local/nginx/conf/*.conf \
     && printf 'VERSION = "%s"\n' "${FRIGATE_VERSION}" > /opt/frigate/frigate/version.py \
     && python3 -m compileall -q -j0 /opt/frigate/frigate
