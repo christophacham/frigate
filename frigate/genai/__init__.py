@@ -594,4 +594,11 @@ def load_providers() -> None:
     for filename in os.listdir(plugins_dir):
         if filename.endswith(".py") and filename != "__init__.py":
             module_name = f"frigate.genai.plugins.{filename[:-3]}"
-            importlib.import_module(module_name)
+            try:
+                importlib.import_module(module_name)
+            except ModuleNotFoundError as exc:
+                logger.debug(
+                    "Skipping GenAI provider %s: optional dependency %s not installed",
+                    module_name,
+                    exc.name,
+                )

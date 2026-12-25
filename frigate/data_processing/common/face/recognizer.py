@@ -6,7 +6,6 @@ from abc import ABC, abstractmethod
 
 import cv2
 import numpy as np
-from scipy import stats
 
 from frigate.config import FrigateConfig
 from frigate.const import FACE_DIR
@@ -100,6 +99,19 @@ class FaceRecognizer(ABC):
             return 0.0
 
 
+def _trim_mean(arr: np.ndarray, proportiontocut: float, axis: int = 0) -> np.ndarray:
+    """Trimmed mean along an axis, matching scipy.stats.trim_mean."""
+    nobs = arr.shape[axis]
+    lowercut = int(proportiontocut * nobs)
+    uppercut = nobs - lowercut
+    if lowercut > uppercut:
+        raise ValueError("Proportion too big.")
+    sorted_arr = np.sort(arr, axis=axis)
+    slices = [slice(None)] * arr.ndim
+    slices[axis] = slice(lowercut, uppercut)
+    return np.asarray(np.mean(sorted_arr[tuple(slices)], axis=axis))
+
+
 def build_class_mean(
     embs: list[np.ndarray],
     trim: float = 0.15,
@@ -115,22 +127,22 @@ def build_class_mean(
     folder, full-frame screenshots, extreme crops) that per-dimension
     trimming cannot detect.
 
-    Layer 2 (per-dimension): ``scipy.stats.trim_mean`` on the retained set
+    Layer 2 (per-dimension): trimmed mean on the retained set
     to smooth per-component noise (lighting, expression, alignment jitter).
 
-    Collections with fewer than 5 images bypass outlier rejection — too few
-    samples to establish a reliable class center.
+    Collections with fewer than 5 images bypass outlier rejection, since there
+    are too few samples to establish a reliable class center.
     """
     arr = np.stack(embs, axis=0)
 
     if len(arr) < 5:
-        return np.asarray(stats.trim_mean(arr, trim, axis=0))
+        return _trim_mean(arr, trim, axis=0)
 
     keep = np.ones(len(arr), dtype=bool)
     floor = max(5, int(np.ceil(min_keep_frac * len(arr))))
 
     for _ in range(max_iters):
-        mean = stats.trim_mean(arr[keep], trim, axis=0)
+        mean = _trim_mean(arr[keep], trim, axis=0)
         m_norm = mean / (np.linalg.norm(mean) + 1e-9)
         e_norms = arr / (np.linalg.norm(arr, axis=1, keepdims=True) + 1e-9)
         cos = e_norms @ m_norm
@@ -152,7 +164,7 @@ def build_class_mean(
             f"Vector-wise outlier filter dropped {dropped}/{len(arr)} embeddings"
         )
 
-    return np.asarray(stats.trim_mean(arr[keep], trim, axis=0))
+    return _trim_mean(arr[keep], trim, axis=0)
 
 
 def similarity_to_confidence(
@@ -215,7 +227,7 @@ class FaceNetRecognizer(FaceRecognizer):
                     img = cv2.imread(os.path.join(face_folder, image))
 
                     if img is None:
-                        continue  # type: ignore[unreachable]
+                        continue
 
                     aligned = self.align_face(img, FACENET_INPUT_SIZE)
 
@@ -333,7 +345,7 @@ class ArcFaceRecognizer(FaceRecognizer):
                     img = cv2.imread(os.path.join(face_folder, image))
 
                     if img is None:
-                        continue  # type: ignore[unreachable]
+                        continue
 
                     aligned = self.align_face(img, ARCFACE_INPUT_SIZE)
 

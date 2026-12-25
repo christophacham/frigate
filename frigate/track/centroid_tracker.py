@@ -4,7 +4,6 @@ from collections import defaultdict
 from typing import Any
 
 import numpy as np
-from scipy.spatial import distance as dist
 
 from frigate.config import DetectConfig
 from frigate.track import ObjectTracker
@@ -195,7 +194,11 @@ class CentroidTracker(ObjectTracker):
             # centroids and new centroids, respectively -- our
             # goal will be to match each current centroid to a new
             # object centroid
-            D = dist.cdist(current_centroids, new_centroids)
+            D = np.linalg.norm(
+                current_centroids[:, np.newaxis, :].astype(np.float64)
+                - new_centroids[np.newaxis, :, :].astype(np.float64),
+                axis=-1,
+            )
 
             # in order to perform this matching we must (1) find the smallest
             # value in each row (i.e. the distance from each current object to
