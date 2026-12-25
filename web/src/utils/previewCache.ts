@@ -284,6 +284,7 @@ export class PreviewFrameImageCache {
   >();
   private readonly inflightPacks = new Map<string, Promise<boolean>>();
   private readonly loadedPacks = new Set<string>();
+  private readonly packedHighWater = new Map<string, number>();
   private readonly failed = new Set<string>();
   private readonly inflight = new Map<
     string,
@@ -549,6 +550,17 @@ export class PreviewFrameImageCache {
     return promise;
   }
 
+  getPackedHighWater(scopeKey: string): number | undefined {
+    return this.packedHighWater.get(scopeKey);
+  }
+
+  setPackedHighWater(scopeKey: string, ts: number): void {
+    const prev = this.packedHighWater.get(scopeKey);
+    if (prev === undefined || ts > prev) {
+      this.packedHighWater.set(scopeKey, ts);
+    }
+  }
+
   get blobCount(): number {
     return this.blobs.size;
   }
@@ -688,6 +700,7 @@ export class PreviewFrameImageCache {
     }
     this.bitmaps.clear();
     this.loadedPacks.clear();
+    this.packedHighWater.clear();
     this.failed.clear();
     this.queue.length = 0;
   }

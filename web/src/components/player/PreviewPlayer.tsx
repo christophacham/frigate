@@ -671,26 +671,44 @@ function PreviewFramesPlayer({
     );
   }, [previewFrames]);
 
+  const hourStart = Math.floor(timeRange.after);
+
   // Stream the current hour's raw WebP frames in a single binary pack into RAM
   // so long random scrub jumps decode locally (~1-2ms) without per-frame HTTP
-  // roundtrips. Falls back to strided overview HTTP prefetch if pack fails.
+  // roundtrips. On subsequent SWR updates for the same camera/hour, only fetch
+  // the delta range beyond the highest packed timestamp.
   useEffect(() => {
     if (!frameTimes || frameTimes.length === 0) {
       return;
     }
 
+    const scopeKey = `${camera}|${hourStart}`;
+    const lastTs = frameTimes[frameTimes.length - 1];
+    const highWater = previewFrameImageCache.getPackedHighWater(scopeKey);
+    if (highWater !== undefined && lastTs <= highWater) {
+      return;
+    }
+
+    const startTs =
+      highWater === undefined
+        ? frameTimes[0]
+        : frameTimes.find((ts) => ts > highWater);
+    if (startTs === undefined) {
+      return;
+    }
+
     const urlForFrame = (ts: number) =>
       `${baseUrl}api/preview/preview_${camera}-${ts}.webp/thumbnail.webp`;
-    const packUrl = `${baseUrl}api/preview/${camera}/start/${frameTimes[0]}/end/${frameTimes[frameTimes.length - 1]}/frame_pack`;
+    const packUrl = `${baseUrl}api/preview/${camera}/start/${startTs}/end/${lastTs}/frame_pack`;
 
-    void previewFrameImageCache
-      .loadPack(packUrl, urlForFrame)
-      .then((ok) => {
-        if (!ok) {
-          previewFrameImageCache.prefetchOverview(frameTimes, urlForFrame);
-        }
-      });
-  }, [camera, frameTimes]);
+    void previewFrameImageCache.loadPack(packUrl, urlForFrame).then((ok) => {
+      if (ok) {
+        previewFrameImageCache.setPackedHighWater(scopeKey, lastTs);
+      } else if (highWater === undefined) {
+        previewFrameImageCache.prefetchOverview(frameTimes, urlForFrame);
+      }
+    });
+  }, [camera, frameTimes, hourStart]);
 
   // controlling frames
 
@@ -700,6 +718,15 @@ function PreviewFramesPlayer({
   const handleFrameReady = useCallback(() => {
     setFirstLoad(false);
   }, []);
+
+  // Clear the canvas overlay whenever camera changes so a prior camera's frame
+  // never lingers on top of the <img> element.
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (canvas && canvas.style.opacity !== "0") {
+      canvas.style.opacity = "0";
+    }
+  }, [camera]);
 
   const controller = useMemo(() => {
     if (!frameTimes || !imgRef.current) {
@@ -722,6 +749,10 @@ function PreviewFramesPlayer({
   useEffect(() => {
     if (previewFrames != undefined && previewFrames.length == 0) {
       setFirstLoad(false);
+      const canvas = canvasRef.current;
+      if (canvas && canvas.style.opacity !== "0") {
+        canvas.style.opacity = "0";
+      }
     }
   }, [previewFrames]);
 
@@ -902,11 +933,13 @@ class PreviewFramesController extends PreviewController {
 
       this.seeking = true;
       void previewFrameImageCache.decodeBitmap(targetUrl).then((bitmap) => {
-        if (!bitmap || this.latestTargetUrl !== targetUrl) {
+        if (this.latestTargetUrl !== targetUrl) {
           return;
         }
-        this.paintBitmap(bitmap);
-        this.seeking = false;
+        if (bitmap) {
+          this.paintBitmap(bitmap);
+        }
+        this.finishedSeeking();
       });
       return true;
     }
