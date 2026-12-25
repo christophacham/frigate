@@ -42,12 +42,16 @@ jobs:
             echo "ERROR: AGENTS.md is missing."
             exit 1
           fi
-          if grep -q "blakeblackshear/frigate/discussions/new" AGENTS.md; then
-            echo "ERROR: Upstream discussion gate crept back into AGENTS.md."
+          rc=0
+          grep -q "blakeblackshear/frigate/discussions/new" AGENTS.md || rc=$?
+          if [ "$rc" -ne 1 ]; then
+            echo "ERROR: AGENTS.md upstream discussion guard failed (exit $rc)."
             exit 1
           fi
-          if grep -rn "AI_POLICY.md" .github/ISSUE_TEMPLATE .github/DISCUSSION_TEMPLATE .github/pull_request_template.md; then
-            echo "ERROR: AI_POLICY.md reference crept back into GitHub templates."
+          rc=0
+          grep -rn "AI_POLICY.md" .github/ISSUE_TEMPLATE .github/DISCUSSION_TEMPLATE .github/pull_request_template.md || rc=$?
+          if [ "$rc" -ne 1 ]; then
+            echo "ERROR: GitHub template AI_POLICY.md guard failed (exit $rc)."
             exit 1
           fi
 
