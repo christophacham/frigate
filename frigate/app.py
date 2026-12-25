@@ -476,7 +476,7 @@ class FrigateApp:
 
     def start_camera_processor(self) -> None:
         self.camera_maintainer = CameraMaintainer(
-            self.config,
+            self.config_holder,
             self.detection_queues,
             self.detected_frames_queue,
             self.camera_metrics,

@@ -1,11 +1,19 @@
-"""Create and maintain camera processes / management."""
+"""Create and maintain camera processes with per-camera self-healing."""
 
 import logging
 import multiprocessing as mp
+import os
 import threading
+import time
+from collections import deque
+from dataclasses import dataclass, field
 from multiprocessing import Queue
 from multiprocessing.managers import DictProxy, SyncManager
+from multiprocessing.sharedctypes import Synchronized
 from multiprocessing.synchronize import Event as MpEvent
+from typing import Literal
+
+import psutil
 
 from frigate.camera import CameraMetrics, PTZMetrics
 from frigate.config import FrigateConfig
@@ -14,8 +22,10 @@ from frigate.config.camera.updater import (
     CameraConfigUpdateEnum,
     CameraConfigUpdateSubscriber,
 )
+from frigate.config.holder import ConfigHolder
 from frigate.const import REPLAY_CAMERA_PREFIX
 from frigate.models import Regions
+from frigate.notices import raise_notice, resolve_notice
 from frigate.object_detection.util import create_detection_input_shm
 from frigate.util.builtin import empty_and_close_queue
 from frigate.util.image import SharedMemoryFrameManager, UntrackedSharedMemory
@@ -25,11 +35,194 @@ from frigate.video import CameraCapture, CameraTracker
 
 logger = logging.getLogger(__name__)
 
+CameraRole = Literal["capture", "tracker"]
+
+# Self-healing supervision thresholds (per camera, per process role).
+HEALTH_CHECK_INTERVAL_S = 10.0
+PROCESS_GRACE_SECONDS = 90.0
+CAPTURE_MEMORY_LIMIT_MB = 1024
+FFMPEG_MEMORY_LIMIT_MB = 1536
+TRACKER_MEMORY_LIMIT_MB = 1024
+MEMORY_CONSECUTIVE_CHECKS = 2
+SHM_ALLOWANCE_MULTIPLIER = 1.25
+TRACKER_EXTRA_SHM_MB = 16.0
+CAPTURE_HEARTBEAT_MIN_TIMEOUT_S = 120.0
+MAX_RESTARTS = 5
+RESTART_WINDOW_S = 600.0
+INITIAL_BACKOFF_S = 5.0
+MAX_BACKOFF_S = 60.0
+HEALTHY_RESET_SECONDS = 300.0
+GRACEFUL_STOP_TIMEOUT_S = 15.0
+FORCE_STOP_TIMEOUT_S = 5.0
+
+
+@dataclass
+class CameraProcessHealth:
+    """Tracks liveness, memory pressure, and restart backoff for one camera process."""
+
+    started_at: float
+    started_wall: float
+    high_memory_checks: int = 0
+    ffmpeg_high_memory_checks: int = 0
+    restart_timestamps: deque[float] = field(
+        default_factory=lambda: deque(maxlen=MAX_RESTARTS)
+    )
+    consecutive_restarts: int = 0
+    next_restart_at: float = 0.0
+    rate_limit_logged: bool = False
+
+    def prune_restarts(self, now: float, window_s: float = RESTART_WINDOW_S) -> None:
+        """Drop restart timestamps older than the rolling window."""
+        while self.restart_timestamps and now - self.restart_timestamps[0] > window_s:
+            self.restart_timestamps.popleft()
+
+    def is_rate_limited(self, now: float) -> bool:
+        """Whether this process has exhausted its rolling restart budget."""
+        self.prune_restarts(now)
+        return len(self.restart_timestamps) >= MAX_RESTARTS
+
+    def is_in_backoff(self, now: float) -> bool:
+        """Whether exponential backoff is still deferring the next restart."""
+        return now < self.next_restart_at
+
+    def record_restart(self, now: float, now_wall: float) -> None:
+        """Record a restart attempt and advance exponential backoff."""
+        self.started_at = now
+        self.started_wall = now_wall
+        self.high_memory_checks = 0
+        self.ffmpeg_high_memory_checks = 0
+        self.restart_timestamps.append(now)
+        self.consecutive_restarts += 1
+        delay = min(
+            MAX_BACKOFF_S,
+            INITIAL_BACKOFF_S * (2 ** (self.consecutive_restarts - 1)),
+        )
+        self.next_restart_at = now + delay
+        self.rate_limit_logged = False
+
+    def maybe_reset_backoff(self, now: float) -> bool:
+        """Clear backoff state after sustained healthy uptime.
+
+        Returns True when a prior backoff/restart streak was cleared.
+        """
+        if (
+            self.consecutive_restarts > 0
+            and self.high_memory_checks == 0
+            and self.ffmpeg_high_memory_checks == 0
+            and (now - self.started_at) >= HEALTHY_RESET_SECONDS
+        ):
+            self.consecutive_restarts = 0
+            self.next_restart_at = 0.0
+            self.rate_limit_logged = False
+            return True
+        return False
+
+
+def get_process_memory_mb(
+    pid: int | None, expected_shm_mb: float = 0.0
+) -> float | None:
+    """Measure private memory (MB) used by a process, excluding expected frame SHM.
+
+    On Linux, reads RssAnon and RssShmem from /proc/<pid>/status so legitimate
+    /dev/shm frame rings and shared libraries never false-trigger recycling,
+    while both anonymous heap leaks and leaked SHM mappings beyond the camera's
+    frame ring are caught. Returns None if the process is gone or a zombie.
+    """
+    if pid is None or pid <= 0:
+        return None
+
+    status_path = f"/proc/{pid}/status"
+    if os.path.isdir("/proc"):
+        try:
+            with open(status_path) as f:
+                lines = f.readlines()
+        except OSError:
+            return None
+
+        rss_anon_kb: int | None = None
+        rss_shmem_kb = 0
+        vm_rss_kb: int | None = None
+        for line in lines:
+            if line.startswith("State:"):
+                state = line.split(":", 1)[1].strip()
+                if state.startswith("Z"):
+                    return None
+            elif line.startswith("RssAnon:"):
+                try:
+                    rss_anon_kb = int(line.split()[1])
+                except (IndexError, ValueError):
+                    pass
+            elif line.startswith("RssShmem:"):
+                try:
+                    rss_shmem_kb = int(line.split()[1])
+                except (IndexError, ValueError):
+                    pass
+            elif line.startswith("VmRSS:"):
+                try:
+                    vm_rss_kb = int(line.split()[1])
+                except (IndexError, ValueError):
+                    pass
+
+        if rss_anon_kb is not None:
+            anon_mb = rss_anon_kb / 1024.0
+            shmem_mb = rss_shmem_kb / 1024.0
+            excess_shm_mb = max(
+                0.0, shmem_mb - expected_shm_mb * SHM_ALLOWANCE_MULTIPLIER
+            )
+            return anon_mb + excess_shm_mb
+
+        if vm_rss_kb is not None:
+            return max(0.0, vm_rss_kb / 1024.0 - expected_shm_mb)
+
+        return None
+
+    try:
+        mem = psutil.Process(pid).memory_info()
+    except (psutil.Error, OSError):
+        return None
+
+    shared = int(getattr(mem, "shared", 0))
+    private_bytes = max(0, int(mem.rss) - shared)
+    return private_bytes / (1024.0 * 1024.0)
+
+
+def _snapshot_child_processes(pid: int | None) -> list[tuple[int, float]]:
+    """Return (pid, create_time) for all current descendant processes of pid."""
+    if pid is None or pid <= 0:
+        return []
+
+    children: list[tuple[int, float]] = []
+    try:
+        parent = psutil.Process(pid)
+        for child in parent.children(recursive=True):
+            try:
+                children.append((child.pid, child.create_time()))
+            except (psutil.Error, OSError):
+                continue
+    except (psutil.Error, OSError):
+        return []
+
+    return children
+
+
+def _close_process_handle(process: mp.Process | None) -> None:
+    """Release an exited multiprocessing.Process handle and its sentinel fd."""
+    if process is None:
+        return
+    try:
+        process.join(timeout=0)
+    except (AssertionError, ValueError, OSError):
+        pass
+    try:
+        process.close()
+    except (ValueError, OSError):
+        pass
+
 
 class CameraMaintainer(threading.Thread):
     def __init__(
         self,
-        config: FrigateConfig,
+        config: FrigateConfig | ConfigHolder,
         detection_queues: dict[str, Queue],
         detected_frames_queue: Queue,
         camera_metrics: DictProxy,
@@ -38,7 +231,12 @@ class CameraMaintainer(threading.Thread):
         metrics_manager: SyncManager,
     ):
         super().__init__(name="camera_processor")
-        self.config = config
+        if isinstance(config, ConfigHolder):
+            self._config_holder = config
+            self._config_holder.subscribe(self._on_config_update)
+        else:
+            self._config_holder = ConfigHolder(config)
+
         self.detection_queues = detection_queues
         self.detected_frames_queue = detected_frames_queue
         self.stop_event = stop_event
@@ -56,21 +254,49 @@ class CameraMaintainer(threading.Thread):
             ],
         )
         self.shm_count = self.__calculate_shm_frame_count()
-        self.camera_processes: dict[str, mp.Process] = {}
-        self.capture_processes: dict[str, mp.Process] = {}
-        self.camera_stop_events: dict[str, MpEvent] = {}
+        self.camera_shm_counts: dict[str, int] = {}
+        self.camera_processes: dict[str, mp.Process | None] = {}
+        self.capture_processes: dict[str, mp.Process | None] = {}
+        self.capture_stop_events: dict[str, MpEvent] = {}
+        self.tracker_stop_events: dict[str, MpEvent] = {}
+        self.capture_heartbeats: dict[str, Synchronized] = {}
+        self.process_health: dict[tuple[str, CameraRole], CameraProcessHealth] = {}
         self.metrics_manager = metrics_manager
 
-    def __ensure_camera_stop_event(self, camera: str) -> MpEvent:
-        camera_stop_event = self.camera_stop_events.get(camera)
+    @property
+    def config(self) -> FrigateConfig:
+        """The current runtime config, following /api/config/set swaps."""
+        return self._config_holder.config
 
-        if camera_stop_event is None:
-            camera_stop_event = mp.Event()
-            self.camera_stop_events[camera] = camera_stop_event
+    def _on_config_update(self, new_config: FrigateConfig) -> None:
+        """Keep the update subscriber pointed at the latest swapped config."""
+        self.update_subscriber.config = new_config
+
+    def _new_stop_event(self, store: dict[str, MpEvent], camera: str) -> MpEvent:
+        """Create a fresh stop event for a newly spawned camera process."""
+        event = mp.Event()
+        store[camera] = event
+        return event
+
+    def _ensure_heartbeat(self, camera: str) -> Synchronized:
+        """Return a reset monotonic heartbeat slot for a camera capture process."""
+        hb = self.capture_heartbeats.get(camera)
+        if hb is None:
+            hb = mp.Value("d", 0.0)
+            self.capture_heartbeats[camera] = hb
         else:
-            camera_stop_event.clear()
+            hb.value = 0.0
+        return hb
 
-        return camera_stop_event
+    def _get_or_init_health(
+        self, camera: str, role: CameraRole, now: float, now_wall: float
+    ) -> CameraProcessHealth:
+        key = (camera, role)
+        health = self.process_health.get(key)
+        if health is None:
+            health = CameraProcessHealth(started_at=now, started_wall=now_wall)
+            self.process_health[key] = health
+        return health
 
     def __init_historical_regions(self) -> None:
         # delete region grids for removed or renamed cameras
@@ -108,17 +334,53 @@ class CameraMaintainer(threading.Thread):
 
         return int(shm_stats["shm_frame_count"])
 
+    def _ensure_camera_frame_slots(
+        self,
+        name: str,
+        config: CameraConfig,
+        count: int,
+        *,
+        reset_ledger: bool,
+    ) -> None:
+        """Ensure per-frame YUV SHM slots and frame-times ledger exist at the right size."""
+        frame_size = config.frame_shape_yuv[0] * config.frame_shape_yuv[1]
+        for i in range(count):
+            slot_name = f"{config.name}_frame{i}"
+            existing = self.frame_manager.shm_store.get(slot_name)
+            if existing is not None and existing.size == frame_size:
+                continue
+            if existing is not None:
+                self.frame_manager.delete(slot_name)
+            self.frame_manager.create(slot_name, frame_size)
+
+        ledger_name = f"{config.name}_frame_times"
+        ledger_size = max(count, 1) * 8
+        existing_ledger = self.frame_manager.shm_store.get(ledger_name)
+        if (
+            reset_ledger
+            or existing_ledger is None
+            or existing_ledger.size != ledger_size
+        ):
+            # a leftover ledger from an unclean exit may be the wrong length
+            self.frame_manager.delete(ledger_name)
+            self.frame_manager.create(ledger_name, ledger_size)
+
     def __start_camera_processor(
-        self, name: str, config: CameraConfig, runtime: bool = False
+        self,
+        name: str,
+        config: CameraConfig,
+        runtime: bool = False,
+        *,
+        reuse_resources: bool = False,
     ) -> None:
         if not config.enabled_in_config:
-            logger.info(f"Camera processor not started for disabled camera {name}")
+            logger.info("Camera processor not started for disabled camera %s", name)
             return
 
-        camera_stop_event = self.__ensure_camera_stop_event(name)
+        tracker_stop_event = self._new_stop_event(self.tracker_stop_events, name)
         model = self.config.model_for_camera(name)
 
-        if runtime:
+        if runtime and not reuse_resources:
             self.camera_metrics[name] = CameraMetrics(self.metrics_manager)
             self.ptz_metrics[name] = PTZMetrics()
             self.region_grids[name] = get_camera_regions_grid(
@@ -133,6 +395,12 @@ class CameraMaintainer(threading.Thread):
                 UntrackedSharedMemory(name=f"out-{name}", create=True, size=20 * 6 * 4)
             except FileExistsError:
                 pass
+        elif name not in self.region_grids:
+            self.region_grids[name] = get_camera_regions_grid(
+                name,
+                config.detect,
+                max(model.width, model.height),
+            )
 
         camera_process = CameraTracker(
             config,
@@ -143,69 +411,202 @@ class CameraMaintainer(threading.Thread):
             self.camera_metrics[name],
             self.ptz_metrics[name],
             self.region_grids[name],
-            camera_stop_event,
+            tracker_stop_event,
             self.config.logger,
         )
         self.camera_processes[name] = camera_process
         camera_process.start()
-        self.camera_metrics[name].process_pid.value = camera_process.pid
-        logger.info(f"Camera processor started for {name}: {camera_process.pid}")
+        self.camera_metrics[name].process_pid.value = camera_process.pid or 0
+        if not reuse_resources:
+            self.process_health[(name, "tracker")] = CameraProcessHealth(
+                started_at=time.monotonic(), started_wall=time.time()
+            )
+        logger.info("Camera processor started for %s: %s", name, camera_process.pid)
 
     def __start_camera_capture(
-        self, name: str, config: CameraConfig, runtime: bool = False
+        self,
+        name: str,
+        config: CameraConfig,
+        runtime: bool = False,
+        *,
+        reuse_shm: bool = False,
     ) -> None:
         if not config.enabled_in_config:
-            logger.info(f"Capture process not started for disabled camera {name}")
+            logger.info("Capture process not started for disabled camera %s", name)
             return
 
-        camera_stop_event = self.__ensure_camera_stop_event(name)
+        capture_stop_event = self._new_stop_event(self.capture_stop_events, name)
+        heartbeat = self._ensure_heartbeat(name)
 
-        # pre-create shms
-        count = 10 if runtime else self.shm_count
-        for i in range(count):
-            frame_size = config.frame_shape_yuv[0] * config.frame_shape_yuv[1]
-            self.frame_manager.create(f"{config.name}_frame{i}", frame_size)
+        if reuse_shm and name in self.camera_shm_counts:
+            count = self.camera_shm_counts[name]
+        else:
+            count = 10 if runtime else self.shm_count
+            self.camera_shm_counts[name] = count
 
-        # a leftover ledger from an unclean exit may be the wrong length
-        self.frame_manager.delete(f"{config.name}_frame_times")
-        self.frame_manager.create(f"{config.name}_frame_times", max(count, 1) * 8)
+        self._ensure_camera_frame_slots(name, config, count, reset_ledger=not reuse_shm)
+        config.create_ffmpeg_cmds()
 
         capture_process = CameraCapture(
             config,
             count,
             self.camera_metrics[name],
-            camera_stop_event,
+            capture_stop_event,
             self.config.logger,
+            heartbeat=heartbeat,
         )
         capture_process.daemon = True
         self.capture_processes[name] = capture_process
         capture_process.start()
-        self.camera_metrics[name].capture_process_pid.value = capture_process.pid
-        logger.info(f"Capture process started for {name}: {capture_process.pid}")
+        self.camera_metrics[name].capture_process_pid.value = capture_process.pid or 0
+        if not reuse_shm:
+            self.process_health[(name, "capture")] = CameraProcessHealth(
+                started_at=time.monotonic(), started_wall=time.time()
+            )
+        logger.info("Capture process started for %s: %s", name, capture_process.pid)
 
-    def __stop_camera_capture_process(self, camera: str) -> None:
+    def _reap_camera_ffmpeg_processes(
+        self,
+        camera: str,
+        *,
+        extra_children: list[tuple[int, float]] | None = None,
+        started_wall: float = 0.0,
+        ffmpeg_binary: str | None = None,
+    ) -> int:
+        """Terminate and reap any orphaned ffmpeg processes left by a dead capture process."""
+        metrics = self.camera_metrics.get(camera)
+        candidates: dict[int, tuple[float | None, bool]] = {}
+
+        # (expected_create_time, require_ffmpeg_name)
+        for pid, create_time in extra_children or []:
+            candidates[pid] = (create_time, False)
+
+        active_registry = getattr(metrics, "active_ffmpeg_pids", None)
+        if active_registry is not None:
+            try:
+                registered = list(active_registry.items())
+                active_registry.clear()
+            except OSError:
+                registered = []
+            for pid, create_time in registered:
+                if isinstance(pid, int) and pid > 1:
+                    candidates.setdefault(pid, (float(create_time), True))
+
+        if metrics is not None and metrics.ffmpeg_pid.value:
+            detect_pid = int(metrics.ffmpeg_pid.value)
+            if detect_pid > 1 and detect_pid not in candidates:
+                candidates[detect_pid] = (None, True)
+
+        if not candidates:
+            return 0
+
+        expected_names = {"ffmpeg"}
+        if ffmpeg_binary:
+            base = os.path.basename(ffmpeg_binary).lower()
+            if base:
+                expected_names.add(base)
+
+        self_pid = os.getpid()
+        to_wait: list[psutil.Process] = []
+        for pid, (expected_create_time, require_ffmpeg_name) in candidates.items():
+            if pid <= 1 or pid == self_pid:
+                continue
+            try:
+                proc = psutil.Process(pid)
+                if proc.status() == psutil.STATUS_ZOMBIE:
+                    continue
+                proc_name = proc.name().lower()
+                if require_ffmpeg_name and not any(
+                    name in proc_name for name in expected_names
+                ):
+                    continue
+                proc_create_time = proc.create_time()
+                if expected_create_time is not None:
+                    if abs(proc_create_time - expected_create_time) > 2.0:
+                        continue
+                elif started_wall > 0.0 and proc_create_time < started_wall - 2.0:
+                    continue
+                proc.terminate()
+                to_wait.append(proc)
+            except (psutil.Error, OSError):
+                continue
+
+        if not to_wait:
+            return 0
+
+        _, alive = psutil.wait_procs(to_wait, timeout=FORCE_STOP_TIMEOUT_S)
+        for proc in alive:
+            try:
+                proc.kill()
+            except (psutil.Error, OSError):
+                pass
+        if alive:
+            psutil.wait_procs(alive, timeout=3.0)
+
+        logger.warning(
+            "Cleaned up %d orphaned ffmpeg process(es) for %s",
+            len(to_wait),
+            camera,
+        )
+        return len(to_wait)
+
+    def __stop_camera_capture_process(
+        self,
+        camera: str,
+        *,
+        graceful_timeout: float = 10.0,
+        reap_orphans: bool = True,
+    ) -> None:
         capture_process = self.capture_processes.get(camera)
-        if capture_process is not None:
-            logger.info(f"Waiting for capture process for {camera} to stop")
-            camera_stop_event = self.camera_stop_events.get(camera)
+        if capture_process is None:
+            return
 
-            if camera_stop_event is not None:
-                camera_stop_event.set()
+        health = self.process_health.get((camera, "capture"))
+        started_wall = health.started_wall if health is not None else 0.0
+        extra_children: list[tuple[int, float]] = []
 
-            capture_process.join(timeout=10)
+        if capture_process.is_alive():
+            logger.info("Waiting for capture process for %s to stop", camera)
+            capture_stop_event = self.capture_stop_events.get(camera)
+            if capture_stop_event is not None:
+                capture_stop_event.set()
+
+            capture_process.join(timeout=graceful_timeout)
             if capture_process.is_alive():
+                extra_children = _snapshot_child_processes(capture_process.pid)
                 logger.warning(
-                    f"Capture process for {camera} didn't exit, forcing termination"
+                    "Capture process for %s didn't exit, forcing termination",
+                    camera,
                 )
                 capture_process.terminate()
-                capture_process.join()
+                capture_process.join(timeout=FORCE_STOP_TIMEOUT_S)
+                if capture_process.is_alive():
+                    logger.warning(
+                        "Capture process for %s ignored SIGTERM, killing",
+                        camera,
+                    )
+                    capture_process.kill()
+                    capture_process.join(timeout=FORCE_STOP_TIMEOUT_S)
+
+        _close_process_handle(capture_process)
+        if reap_orphans:
+            camera_config = self.config.cameras.get(camera)
+            ffmpeg_binary = (
+                camera_config.ffmpeg.ffmpeg_path if camera_config is not None else None
+            )
+            self._reap_camera_ffmpeg_processes(
+                camera,
+                extra_children=extra_children,
+                started_wall=started_wall,
+                ffmpeg_binary=ffmpeg_binary,
+            )
 
     def __unlink_camera_frame_slots(self, camera: str) -> None:
         """Drop the camera's per-frame YUV SHM segments from this
         process's frame_manager and unlink them at the OS level.
 
         Safe to call after the camera's capture/processor subprocesses
-        have been joined — they no longer hold mappings, so unlink frees
+        have been joined - they no longer hold mappings, so unlink frees
         the segments immediately. Other long-lived processes that opened
         these slots will continue using their existing mappings until
         they call frame_manager.get with a shape that no longer fits
@@ -219,22 +620,447 @@ class CameraMaintainer(threading.Thread):
             except Exception as exc:
                 logger.debug("Could not unlink SHM %s: %s", name, exc)
 
-    def __stop_camera_process(self, camera: str) -> None:
+    def __stop_camera_process(
+        self,
+        camera: str,
+        *,
+        close_frame_queue: bool = True,
+        graceful_timeout: float = 10.0,
+    ) -> None:
         camera_process = self.camera_processes.get(camera)
-        if camera_process is not None:
-            logger.info(f"Waiting for process for {camera} to stop")
-            camera_stop_event = self.camera_stop_events.get(camera)
+        if camera_process is None:
+            return
 
-            if camera_stop_event is not None:
-                camera_stop_event.set()
+        if camera_process.is_alive():
+            logger.info("Waiting for process for %s to stop", camera)
+            tracker_stop_event = self.tracker_stop_events.get(camera)
+            if tracker_stop_event is not None:
+                tracker_stop_event.set()
 
-            camera_process.join(timeout=10)
+            camera_process.join(timeout=graceful_timeout)
             if camera_process.is_alive():
-                logger.warning(f"Process for {camera} didn't exit, forcing termination")
+                logger.warning(
+                    "Process for %s didn't exit, forcing termination", camera
+                )
                 camera_process.terminate()
-                camera_process.join()
-            logger.info(f"Closing frame queue for {camera}")
+                camera_process.join(timeout=FORCE_STOP_TIMEOUT_S)
+                if camera_process.is_alive():
+                    logger.warning("Process for %s ignored SIGTERM, killing", camera)
+                    camera_process.kill()
+                    camera_process.join(timeout=FORCE_STOP_TIMEOUT_S)
+
+        _close_process_handle(camera_process)
+        if close_frame_queue and camera in self.camera_metrics:
+            logger.info("Closing frame queue for %s", camera)
             empty_and_close_queue(self.camera_metrics[camera].frame_queue)
+
+    def _expected_shm_mb(
+        self, camera: str, camera_config: CameraConfig, role: CameraRole
+    ) -> float:
+        count = self.camera_shm_counts.get(camera, self.shm_count)
+        frame_size = camera_config.frame_shape_yuv[0] * camera_config.frame_shape_yuv[1]
+        ring_bytes = count * frame_size + max(count, 1) * 8
+        extra = TRACKER_EXTRA_SHM_MB if role == "tracker" else 0.0
+        return ring_bytes / (1024.0 * 1024.0) + extra
+
+    def _allow_restart(
+        self, camera: str, role: CameraRole, health: CameraProcessHealth, now: float
+    ) -> bool:
+        """Enforce rolling rate limit and exponential backoff before a restart."""
+        if health.is_rate_limited(now):
+            if not health.rate_limit_logged:
+                logger.error(
+                    "%s process for %s restarted %d times in %ds; backing off",
+                    role.capitalize(),
+                    camera,
+                    MAX_RESTARTS,
+                    int(RESTART_WINDOW_S),
+                )
+                raise_notice(
+                    "camera_process_backoff",
+                    scope=camera,
+                    params={
+                        "max_restarts": MAX_RESTARTS,
+                        "window_minutes": max(1, int(RESTART_WINDOW_S // 60)),
+                    },
+                )
+                health.rate_limit_logged = True
+            return False
+
+        return not health.is_in_backoff(now)
+
+    def _restart_capture_process(
+        self,
+        camera: str,
+        camera_config: CameraConfig,
+        health: CameraProcessHealth,
+        now: float,
+        now_wall: float,
+        *,
+        reason: str,
+        notice_kind: str,
+        notice_params: dict[str, int] | None = None,
+        graceful: bool,
+    ) -> None:
+        """Recycle only this camera's capture process without affecting other cameras."""
+        if not self._allow_restart(camera, "capture", health, now):
+            return
+
+        logger.warning(
+            "Restarting capture process for %s: %s",
+            camera,
+            reason,
+        )
+        health.record_restart(now, now_wall)
+
+        try:
+            self.__stop_camera_capture_process(
+                camera,
+                graceful_timeout=GRACEFUL_STOP_TIMEOUT_S if graceful else 1.0,
+                reap_orphans=True,
+            )
+            self.capture_processes[camera] = None
+
+            if self.stop_event.is_set():
+                return
+
+            metrics = self.camera_metrics.get(camera)
+            if metrics is not None:
+                metrics.camera_fps.value = 0
+                metrics.skipped_fps.value = 0
+                metrics.ffmpeg_pid.value = 0
+
+            self.__start_camera_capture(camera, camera_config, reuse_shm=True)
+            raise_notice(notice_kind, scope=camera, params=notice_params)
+        except Exception:
+            self.capture_processes[camera] = None
+            logger.exception("Failed to restart capture process for %s", camera)
+
+    def _restart_tracker_process(
+        self,
+        camera: str,
+        camera_config: CameraConfig,
+        health: CameraProcessHealth,
+        now: float,
+        now_wall: float,
+        *,
+        reason: str,
+        notice_kind: str,
+        notice_params: dict[str, int] | None = None,
+        graceful: bool,
+    ) -> None:
+        """Recycle only this camera's tracking process without interrupting capture."""
+        if not self._allow_restart(camera, "tracker", health, now):
+            return
+
+        logger.warning(
+            "Restarting detection process for %s: %s",
+            camera,
+            reason,
+        )
+        health.record_restart(now, now_wall)
+
+        try:
+            self.__stop_camera_process(
+                camera,
+                close_frame_queue=False,
+                graceful_timeout=GRACEFUL_STOP_TIMEOUT_S if graceful else 1.0,
+            )
+            self.camera_processes[camera] = None
+
+            if self.stop_event.is_set():
+                return
+
+            metrics = self.camera_metrics.get(camera)
+            if metrics is not None:
+                metrics.process_fps.value = 0
+                metrics.detection_fps.value = 0
+                metrics.dropped_fps.value = 0
+
+            self.__start_camera_processor(camera, camera_config, reuse_resources=True)
+            raise_notice(notice_kind, scope=camera, params=notice_params)
+        except Exception:
+            self.camera_processes[camera] = None
+            logger.exception("Failed to restart detection process for %s", camera)
+
+    def _maybe_resolve_backoff_notice(self, camera: str, now: float) -> None:
+        """Resolve the backoff notice once both roles for camera are healthy."""
+        for role in ("capture", "tracker"):
+            health = self.process_health.get((camera, role))
+            if health is not None and (
+                health.is_rate_limited(now) or health.consecutive_restarts > 0
+            ):
+                return
+        resolve_notice("camera_process_backoff", camera)
+
+    def _peak_camera_ffmpeg_memory_mb(self, camera: str) -> tuple[int, float] | None:
+        """Return (pid, private_mb) for the highest-memory active ffmpeg child of camera."""
+        metrics = self.camera_metrics.get(camera)
+        if metrics is None:
+            return None
+
+        pids: set[int] = set()
+        active_registry = getattr(metrics, "active_ffmpeg_pids", None)
+        if active_registry is not None:
+            try:
+                for pid in active_registry.keys():
+                    if isinstance(pid, int) and pid > 1:
+                        pids.add(pid)
+            except OSError:
+                pass
+
+        if metrics.ffmpeg_pid.value:
+            detect_pid = int(metrics.ffmpeg_pid.value)
+            if detect_pid > 1:
+                pids.add(detect_pid)
+
+        peak: tuple[int, float] | None = None
+        for pid in pids:
+            mem_mb = get_process_memory_mb(pid)
+            if mem_mb is None:
+                continue
+            if peak is None or mem_mb > peak[1]:
+                peak = (pid, mem_mb)
+        return peak
+
+    def _check_capture_health(
+        self,
+        camera: str,
+        camera_config: CameraConfig,
+        now: float,
+        now_wall: float,
+    ) -> None:
+        process = self.capture_processes.get(camera)
+        health = self._get_or_init_health(camera, "capture", now, now_wall)
+
+        if process is None or not process.is_alive():
+            health.high_memory_checks = 0
+            health.ffmpeg_high_memory_checks = 0
+            exitcode = process.exitcode if process is not None else None
+            pid = process.pid if process is not None else None
+            if process is not None:
+                # Reap the dead process and any orphaned ffmpeg right away so
+                # backoff/rate-limiting never leaves zombies or stale FPS behind.
+                self.__stop_camera_capture_process(
+                    camera, graceful_timeout=0.0, reap_orphans=True
+                )
+                self.capture_processes[camera] = None
+                metrics = self.camera_metrics.get(camera)
+                if metrics is not None:
+                    metrics.camera_fps.value = 0
+                    metrics.skipped_fps.value = 0
+                    metrics.ffmpeg_pid.value = 0
+            self._restart_capture_process(
+                camera,
+                camera_config,
+                health,
+                now,
+                now_wall,
+                reason=f"process exited unexpectedly (PID {pid}, code {exitcode})",
+                notice_kind="capture_process_restarted",
+                graceful=False,
+            )
+            return
+
+        if health.maybe_reset_backoff(now):
+            self._maybe_resolve_backoff_notice(camera, now)
+
+        age_s = now - health.started_at
+        retry_interval = float(camera_config.ffmpeg.retry_interval)
+        heartbeat_grace_s = max(PROCESS_GRACE_SECONDS, retry_interval + 30.0)
+        heartbeat_timeout_s = max(
+            CAPTURE_HEARTBEAT_MIN_TIMEOUT_S, retry_interval * 2.0 + 60.0
+        )
+
+        heartbeat = self.capture_heartbeats.get(camera)
+        if heartbeat is not None and age_s >= heartbeat_grace_s:
+            last_heartbeat = float(heartbeat.value)
+            stalled_s = (now - last_heartbeat) if last_heartbeat > 0.0 else age_s
+            if stalled_s > heartbeat_timeout_s:
+                self._restart_capture_process(
+                    camera,
+                    camera_config,
+                    health,
+                    now,
+                    now_wall,
+                    reason=(
+                        f"watchdog unresponsive for {int(stalled_s)}s "
+                        f"(PID {process.pid}, timeout {int(heartbeat_timeout_s)}s)"
+                    ),
+                    notice_kind="capture_process_restarted",
+                    graceful=False,
+                )
+                return
+
+        if age_s < PROCESS_GRACE_SECONDS:
+            return
+
+        expected_shm_mb = self._expected_shm_mb(camera, camera_config, "capture")
+        mem_mb = get_process_memory_mb(process.pid, expected_shm_mb=expected_shm_mb)
+        if mem_mb is not None and mem_mb > CAPTURE_MEMORY_LIMIT_MB:
+            health.high_memory_checks += 1
+            if health.high_memory_checks >= MEMORY_CONSECUTIVE_CHECKS:
+                rss_rounded = round(mem_mb)
+                self._restart_capture_process(
+                    camera,
+                    camera_config,
+                    health,
+                    now,
+                    now_wall,
+                    reason=(
+                        f"private memory {rss_rounded} MB exceeded "
+                        f"{CAPTURE_MEMORY_LIMIT_MB} MB limit for "
+                        f"{health.high_memory_checks} checks (PID {process.pid})"
+                    ),
+                    notice_kind="capture_process_high_memory",
+                    notice_params={
+                        "rss_mb": rss_rounded,
+                        "limit_mb": CAPTURE_MEMORY_LIMIT_MB,
+                    },
+                    graceful=True,
+                )
+                return
+        else:
+            health.high_memory_checks = 0
+
+        ffmpeg_peak = self._peak_camera_ffmpeg_memory_mb(camera)
+        if ffmpeg_peak is not None and ffmpeg_peak[1] > FFMPEG_MEMORY_LIMIT_MB:
+            health.ffmpeg_high_memory_checks += 1
+            if health.ffmpeg_high_memory_checks >= MEMORY_CONSECUTIVE_CHECKS:
+                ffmpeg_pid, ffmpeg_mb = ffmpeg_peak
+                rss_rounded = round(ffmpeg_mb)
+                self._restart_capture_process(
+                    camera,
+                    camera_config,
+                    health,
+                    now,
+                    now_wall,
+                    reason=(
+                        f"ffmpeg child PID {ffmpeg_pid} private memory {rss_rounded} MB "
+                        f"exceeded {FFMPEG_MEMORY_LIMIT_MB} MB limit for "
+                        f"{health.ffmpeg_high_memory_checks} checks"
+                    ),
+                    notice_kind="capture_process_high_memory",
+                    notice_params={
+                        "rss_mb": rss_rounded,
+                        "limit_mb": FFMPEG_MEMORY_LIMIT_MB,
+                    },
+                    graceful=True,
+                )
+        else:
+            health.ffmpeg_high_memory_checks = 0
+
+    def _check_tracker_health(
+        self,
+        camera: str,
+        camera_config: CameraConfig,
+        now: float,
+        now_wall: float,
+    ) -> None:
+        process = self.camera_processes.get(camera)
+        health = self._get_or_init_health(camera, "tracker", now, now_wall)
+
+        if process is None or not process.is_alive():
+            health.high_memory_checks = 0
+            exitcode = process.exitcode if process is not None else None
+            pid = process.pid if process is not None else None
+            if process is not None:
+                self.__stop_camera_process(
+                    camera, close_frame_queue=False, graceful_timeout=0.0
+                )
+                self.camera_processes[camera] = None
+                metrics = self.camera_metrics.get(camera)
+                if metrics is not None:
+                    metrics.process_fps.value = 0
+                    metrics.detection_fps.value = 0
+                    metrics.dropped_fps.value = 0
+            self._restart_tracker_process(
+                camera,
+                camera_config,
+                health,
+                now,
+                now_wall,
+                reason=f"process exited unexpectedly (PID {pid}, code {exitcode})",
+                notice_kind="detect_process_restarted",
+                graceful=False,
+            )
+            return
+
+        if health.maybe_reset_backoff(now):
+            self._maybe_resolve_backoff_notice(camera, now)
+
+        age_s = now - health.started_at
+        if age_s < PROCESS_GRACE_SECONDS:
+            return
+
+        expected_shm_mb = self._expected_shm_mb(camera, camera_config, "tracker")
+        mem_mb = get_process_memory_mb(process.pid, expected_shm_mb=expected_shm_mb)
+        if mem_mb is not None and mem_mb > TRACKER_MEMORY_LIMIT_MB:
+            health.high_memory_checks += 1
+            if health.high_memory_checks >= MEMORY_CONSECUTIVE_CHECKS:
+                rss_rounded = round(mem_mb)
+                self._restart_tracker_process(
+                    camera,
+                    camera_config,
+                    health,
+                    now,
+                    now_wall,
+                    reason=(
+                        f"private memory {rss_rounded} MB exceeded "
+                        f"{TRACKER_MEMORY_LIMIT_MB} MB limit for "
+                        f"{health.high_memory_checks} checks (PID {process.pid})"
+                    ),
+                    notice_kind="detect_process_high_memory",
+                    notice_params={
+                        "rss_mb": rss_rounded,
+                        "limit_mb": TRACKER_MEMORY_LIMIT_MB,
+                    },
+                    graceful=True,
+                )
+        else:
+            health.high_memory_checks = 0
+
+    def check_camera_health(
+        self, now: float | None = None, now_wall: float | None = None
+    ) -> None:
+        """Inspect every supervised camera process and self-heal dead or leaking ones."""
+        if self.stop_event.is_set():
+            return
+
+        check_now = time.monotonic() if now is None else now
+        check_wall = time.time() if now_wall is None else now_wall
+        current_config = self.config
+
+        for camera in list(self.capture_processes.keys()):
+            if self.stop_event.is_set():
+                return
+            if camera.startswith(REPLAY_CAMERA_PREFIX):
+                continue
+            camera_config = current_config.cameras.get(camera)
+            if camera_config is None or not camera_config.enabled_in_config:
+                continue
+            self._check_capture_health(camera, camera_config, check_now, check_wall)
+
+        for camera in list(self.camera_processes.keys()):
+            if self.stop_event.is_set():
+                return
+            if camera.startswith(REPLAY_CAMERA_PREFIX):
+                continue
+            camera_config = current_config.cameras.get(camera)
+            if camera_config is None or not camera_config.enabled_in_config:
+                continue
+            self._check_tracker_health(camera, camera_config, check_now, check_wall)
+
+    def _clear_camera_tracking(self, camera: str) -> None:
+        """Drop per-camera supervision state after camera removal."""
+        self.capture_processes.pop(camera, None)
+        self.camera_processes.pop(camera, None)
+        self.capture_stop_events.pop(camera, None)
+        self.tracker_stop_events.pop(camera, None)
+        self.capture_heartbeats.pop(camera, None)
+        self.camera_shm_counts.pop(camera, None)
+        self.process_health.pop((camera, "capture"), None)
+        self.process_health.pop((camera, "tracker"), None)
 
     def run(self) -> None:
         self.__init_historical_regions()
@@ -243,6 +1069,8 @@ class CameraMaintainer(threading.Thread):
         for camera, config in self.config.cameras.items():
             self.__start_camera_processor(camera, config)
             self.__start_camera_capture(camera, config)
+
+        last_health_check = time.monotonic()
 
         while not self.stop_event.wait(1):
             updates = self.update_subscriber.check_for_updates()
@@ -271,9 +1099,7 @@ class CameraMaintainer(threading.Thread):
                         self.__stop_camera_capture_process(camera)
                         self.__stop_camera_process(camera)
                         self.__unlink_camera_frame_slots(camera)
-                        self.capture_processes.pop(camera, None)
-                        self.camera_processes.pop(camera, None)
-                        self.camera_stop_events.pop(camera, None)
+                        self._clear_camera_tracking(camera)
                         self.region_grids.pop(camera, None)
                         self.camera_metrics.pop(camera, None)
                         self.ptz_metrics.pop(camera, None)
@@ -310,12 +1136,23 @@ class CameraMaintainer(threading.Thread):
                         self.__start_camera_processor(camera, new_config, runtime=True)
                         self.__start_camera_capture(camera, new_config, runtime=True)
 
+            now = time.monotonic()
+            if now - last_health_check >= HEALTH_CHECK_INTERVAL_S:
+                self.check_camera_health(now=now)
+                last_health_check = time.monotonic()
+
+        # signal all camera processes concurrently before joining them
+        for event in self.capture_stop_events.values():
+            event.set()
+        for event in self.tracker_stop_events.values():
+            event.set()
+
         # ensure the capture processes are done
-        for camera in self.capture_processes.keys():
+        for camera in list(self.capture_processes.keys()):
             self.__stop_camera_capture_process(camera)
 
         # ensure the camera processors are done
-        for camera in self.camera_processes.keys():
+        for camera in list(self.camera_processes.keys()):
             self.__stop_camera_process(camera)
 
         self.update_subscriber.stop()

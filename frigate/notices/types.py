@@ -72,6 +72,41 @@ _KINDS = (
     NoticeKind(
         "detect_high_cpu", NoticeSeverity.warning, "camera", link="/system#cameras"
     ),
+    NoticeKind(
+        "capture_process_restarted",
+        NoticeSeverity.warning,
+        "camera",
+        link="/system#cameras",
+        reportable=False,
+    ),
+    NoticeKind(
+        "capture_process_high_memory",
+        NoticeSeverity.warning,
+        "camera",
+        link="/system#cameras",
+        reportable=False,
+    ),
+    NoticeKind(
+        "detect_process_restarted",
+        NoticeSeverity.warning,
+        "camera",
+        link="/system#cameras",
+        reportable=False,
+    ),
+    NoticeKind(
+        "detect_process_high_memory",
+        NoticeSeverity.warning,
+        "camera",
+        link="/system#cameras",
+        reportable=False,
+    ),
+    NoticeKind(
+        "camera_process_backoff",
+        NoticeSeverity.error,
+        "camera",
+        link="/system#cameras",
+        reportable=False,
+    ),
     # once per run of recordings with almost no audio, which stall in browsers
     NoticeKind(
         "recording_audio_dropout",
