@@ -471,17 +471,50 @@ class TestCameraSelfHealing(unittest.TestCase):
     def test_leaking_ffmpeg_child_recycles_only_that_camera(self) -> None:
         maintainer, _ = self._make_maintainer(["cam_a", "cam_b"])
         maintainer.camera_metrics["cam_a"].ffmpeg_pid.value = 6001
-        maintainer.camera_metrics["cam_a"].active_ffmpeg_pids = {6001: 1000.0}
+        maintainer.camera_metrics["cam_a"].active_ffmpeg_pids = {
+            6001: 1000.0,  # real leaking ffmpeg
+            6002: 1000.0,  # recycled PID with different create_time -> ignored
+            6003: 1000.0,  # non-ffmpeg process -> ignored
+        }
         healthy_cam_b = maintainer.capture_processes["cam_b"]
         old_stop_a = maintainer.capture_stop_events["cam_a"]
         new_capture = _fake_process(9150, alive=True)
 
+        proc_real = MagicMock()
+        proc_real.status.return_value = psutil.STATUS_SLEEPING
+        proc_real.name.return_value = "ffmpeg"
+        proc_real.create_time.return_value = 1000.1
+
+        proc_recycled = MagicMock()
+        proc_recycled.status.return_value = psutil.STATUS_SLEEPING
+        proc_recycled.name.return_value = "ffmpeg"
+        proc_recycled.create_time.return_value = 2500.0
+
+        proc_other = MagicMock()
+        proc_other.status.return_value = psutil.STATUS_SLEEPING
+        proc_other.name.return_value = "nginx"
+        proc_other.create_time.return_value = 1000.0
+
+        fake_procs = {6001: proc_real, 6002: proc_recycled, 6003: proc_other}
+
         def fake_mem(pid, expected_shm_mb=0.0):
-            return (FFMPEG_MEMORY_LIMIT_MB + 200.0) if pid == 6001 else 120.0
+            if pid == 6001:
+                return FFMPEG_MEMORY_LIMIT_MB + 200.0
+            if pid in (6002, 6003):
+                return FFMPEG_MEMORY_LIMIT_MB + 9999.0
+            return 120.0
 
         with (
             patch("frigate.camera.maintainer.CameraCapture", return_value=new_capture),
             patch("frigate.camera.maintainer.raise_notice") as mock_notice,
+            patch(
+                "frigate.camera.maintainer.psutil.Process",
+                side_effect=lambda pid: fake_procs[pid],
+            ),
+            patch(
+                "frigate.camera.maintainer.psutil.wait_procs",
+                return_value=([proc_real], []),
+            ),
             patch(
                 "frigate.camera.maintainer.get_process_memory_mb", side_effect=fake_mem
             ),
@@ -513,6 +546,65 @@ class TestCameraSelfHealing(unittest.TestCase):
                 "limit_mb": FFMPEG_MEMORY_LIMIT_MB,
             },
         )
+
+    def test_hung_restart_reaps_fallback_ffmpeg_started_long_before_restart(
+        self,
+    ) -> None:
+        """Stopping before record_restart preserves prior started_wall for fallback reaping."""
+        maintainer, _ = self._make_maintainer(["cam_a"], retry_interval=15.0)
+        # Capture started at wall time 1000.0; active_ffmpeg_pids missed PID 6100,
+        # which only appears in fallback metrics.ffmpeg_pid and started at 1005.0.
+        maintainer.process_health[("cam_a", "capture")] = CameraProcessHealth(
+            started_at=0.0, started_wall=1000.0
+        )
+        maintainer.camera_metrics["cam_a"].active_ffmpeg_pids = {}
+        maintainer.camera_metrics["cam_a"].ffmpeg_pid.value = 6100
+        maintainer.capture_heartbeats["cam_a"].value = 100.0
+        maintainer.capture_processes["cam_a"].is_alive.side_effect = [
+            True,
+            True,
+            False,
+        ]
+
+        fallback_proc = MagicMock()
+        fallback_proc.status.return_value = psutil.STATUS_SLEEPING
+        fallback_proc.name.return_value = "ffmpeg"
+        fallback_proc.create_time.return_value = 1005.0
+
+        new_capture = _fake_process(9250, alive=True)
+
+        with (
+            patch("frigate.camera.maintainer.CameraCapture", return_value=new_capture),
+            patch("frigate.camera.maintainer.raise_notice"),
+            patch(
+                "frigate.camera.maintainer.psutil.Process",
+                side_effect=lambda pid: fallback_proc if pid == 6100 else MagicMock(),
+            ),
+            patch(
+                "frigate.camera.maintainer.psutil.wait_procs",
+                return_value=([fallback_proc], []),
+            ),
+            patch(
+                "frigate.camera.maintainer.get_process_memory_mb", return_value=120.0
+            ),
+        ):
+            # Trigger hung-watchdog restart at wall time 3000.0 (>2s after 1005.0).
+            maintainer.check_camera_health(now=225.0, now_wall=3000.0)
+
+        fallback_proc.terminate.assert_called_once()
+        new_capture.start.assert_called_once()
+        self.assertEqual(
+            maintainer.process_health[("cam_a", "capture")].started_wall, 3000.0
+        )
+
+    def test_clear_camera_tracking_resolves_backoff_notice(self) -> None:
+        maintainer, _ = self._make_maintainer(["cam_a"])
+        with patch("frigate.camera.maintainer.resolve_notice") as mock_resolve:
+            maintainer._clear_camera_tracking("cam_a")
+
+        mock_resolve.assert_called_once_with("camera_process_backoff", "cam_a")
+        self.assertNotIn("cam_a", maintainer.capture_processes)
+        self.assertNotIn(("cam_a", "capture"), maintainer.process_health)
 
     def test_unresponsive_capture_watchdog_restarts_only_hung_camera(self) -> None:
         maintainer, _ = self._make_maintainer(["cam_a", "cam_b"], retry_interval=15.0)
