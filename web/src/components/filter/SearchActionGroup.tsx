@@ -117,7 +117,7 @@ export default function SearchActionGroup({
         </AlertDialogContent>
       </AlertDialog>
 
-      <div className="absolute inset-x-2 inset-y-0 flex items-center justify-between gap-2 bg-background py-2 md:left-auto">
+      <div className="flex w-full flex-wrap items-center justify-between gap-2">
         <div className="mx-1 flex items-center justify-center text-sm text-muted-foreground">
           <div className="p-1">
             {t("selected", {
@@ -126,21 +126,23 @@ export default function SearchActionGroup({
             })}
           </div>
           <div className="p-1">{"|"}</div>
-          <div
+          <button
+            type="button"
             className="cursor-pointer p-2 text-primary hover:rounded-lg hover:bg-secondary"
             onClick={onClearSelected}
           >
             {t("button.unselect", { ns: "common" })}
-          </div>
+          </button>
           {selectedObjects.length < totalItems && (
             <>
               <div className="p-1">{"|"}</div>
-              <div
+              <button
+                type="button"
                 className="cursor-pointer p-2 text-primary hover:rounded-lg hover:bg-secondary"
                 onClick={onSelectAllObjects}
               >
                 {t("select_all", { ns: "views/events" })}
-              </div>
+              </button>
             </>
           )}
         </div>

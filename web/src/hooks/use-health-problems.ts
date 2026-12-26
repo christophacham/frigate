@@ -97,6 +97,7 @@ export function useHealthProblems(
       return {
         id: `notice:${notice.id}`,
         source: "registry",
+        kind: notice.kind,
         severity: notice.severity,
         // only a camera scope is a name; other scopes are ids like a release
         scope: isCamera ? (notice.scope ?? undefined) : undefined,

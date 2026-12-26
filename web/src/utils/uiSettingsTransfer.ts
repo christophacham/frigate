@@ -55,6 +55,18 @@ export const TRANSFER_KEYS: TransferKey[] = [
     schema: z.boolean(),
   },
   {
+    key: "showLiveActivity",
+    section: "preferences",
+    namespaced: true,
+    schema: z.boolean(),
+  },
+  {
+    key: "reviewGroupGap",
+    section: "preferences",
+    namespaced: true,
+    schema: z.union([z.literal(0), z.literal(30), z.literal(60)]),
+  },
+  {
     key: "naturalAspectLayout",
     section: "preferences",
     namespaced: true,

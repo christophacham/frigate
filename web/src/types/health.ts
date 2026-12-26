@@ -11,6 +11,8 @@ export type HealthProblem = {
   id: string;
   /** which source produced the row; part of the sort order */
   source: "registry" | "config" | "stream";
+  /** Registry notice kind, used to group the same warning across cameras. */
+  kind?: string;
   severity: HealthSeverity;
   /** camera name or other scope shown as a chip before the text */
   scope?: string;

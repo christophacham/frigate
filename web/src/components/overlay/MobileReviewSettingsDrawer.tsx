@@ -228,7 +228,11 @@ export default function MobileReviewSettingsDrawer({
         position: "top-center",
         action: (
           <a
-            href={`${baseUrl}export`}
+            href={
+              exportCaseId
+                ? `${baseUrl}export?caseId=${encodeURIComponent(exportCaseId)}`
+                : `${baseUrl}export?section=exports`
+            }
             target="_blank"
             rel="noopener noreferrer"
           >

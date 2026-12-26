@@ -23,7 +23,7 @@ async function breakExportsPage(app: FrigateApp) {
 
 /**
  * `useStats` runs `Object.entries(stats.detectors)` and only the status bar
- * and bottom bar call it, so null detectors throw in one chrome component.
+ * and mobile alert call it, so null detectors throw in one chrome component.
  */
 async function breakStatusbar(app: FrigateApp) {
   await app.installDefaults({ stats: { detectors: null } });
@@ -127,7 +127,7 @@ test.describe("Error boundaries - chrome failure @high", () => {
     ],
   });
 
-  test("a thrown status bar leaves the sidebar usable", async ({
+  test("a thrown status bar leaves the navigation usable", async ({
     frigateApp,
   }) => {
     test.skip(frigateApp.isMobile, "The status bar is desktop chrome");
@@ -138,9 +138,9 @@ test.describe("Error boundaries - chrome failure @high", () => {
     await expect(strip).toHaveCount(1);
     await expect(strip.getByRole("button", { name: "Reload" })).toBeVisible();
 
-    // Each chrome component owns a boundary, so the sidebar outlives the
+    // Each chrome component owns a boundary, so the navigation outlives the
     // status bar and the user can still navigate out.
-    await expect(frigateApp.page.locator("aside")).toBeVisible();
+    await expect(frigateApp.page.locator("header nav")).toBeVisible();
     await expect(
       frigateApp.page.locator('a[href="/review"]').first(),
     ).toBeVisible();

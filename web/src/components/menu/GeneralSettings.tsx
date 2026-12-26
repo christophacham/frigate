@@ -6,10 +6,9 @@ import {
   LuLifeBuoy,
   LuList,
   LuLogOut,
-  LuMessageSquare,
+  LuEllipsis,
   LuMoon,
   LuSquarePen,
-  LuScanFace,
   LuRotateCw,
   LuSettings,
   LuSun,
@@ -38,12 +37,9 @@ import {
 import { IoColorPalette } from "react-icons/io5";
 import { useMemo, useState } from "react";
 import { useRestart } from "@/api/ws";
-import {
-  Tooltip,
-  TooltipContent,
-  TooltipTrigger,
-} from "@/components/ui/tooltip";
-import { isDesktop, isMobile } from "react-device-detect";
+import { baseUrl } from "@/api/baseUrl";
+import useNavigation from "@/hooks/use-navigation";
+import { isDesktop } from "react-device-detect";
 import {
   Drawer,
   DrawerContent,
@@ -60,7 +56,7 @@ import {
   DialogTitle,
   DialogTrigger,
 } from "../ui/dialog";
-import { TooltipPortal } from "@radix-ui/react-tooltip";
+
 import { cn } from "@/lib/utils";
 import useSWR from "swr";
 import RestartDialog from "../overlay/dialog/RestartDialog";
@@ -78,31 +74,18 @@ import { useTranslation } from "react-i18next";
 import { supportedLanguageKeys } from "@/lib/const";
 
 import { useDocDomain } from "@/hooks/use-doc-domain";
-import { MdCategory } from "react-icons/md";
 
-type GeneralSettingsProps = {
-  className?: string;
-  large?: boolean;
-};
-
-export default function GeneralSettings({
-  className,
-  large,
-}: GeneralSettingsProps) {
+export default function GeneralSettings() {
   const { t } = useTranslation(["common", "views/settings"]);
   const { getLocaleDocUrl } = useDocDomain();
   const { data: profile } = useSWR("profile");
   const { data: config } = useSWR<FrigateConfig>("config");
   const { data: profilesData, mutate: updateProfiles } =
     useSWR<ProfilesApiResponse>("profiles");
-  const logoutUrl = config?.proxy?.logout_url || "/api/logout";
+  const logoutUrl = config?.proxy?.logout_url || `${baseUrl}api/logout`;
 
-  const hasChatAgent = useMemo(
-    () =>
-      Object.values(config?.genai ?? {}).some((agent) =>
-        agent?.roles?.includes("chat"),
-      ),
-    [config?.genai],
+  const features = useNavigation().filter(
+    (item) => item.feature && item.enabled,
   );
 
   // languages
@@ -221,30 +204,11 @@ export default function GeneralSettings({
   return (
     <>
       <Container>
-        <Trigger>
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <div
-                className={cn(
-                  "flex flex-col items-center justify-center",
-                  isDesktop
-                    ? "cursor-pointer rounded-lg bg-secondary text-secondary-foreground hover:bg-muted"
-                    : "text-secondary-foreground",
-                  large && "size-12",
-                  className,
-                )}
-              >
-                <LuSettings
-                  className={cn("md:m-[6px]", large ? "size-6" : "size-5")}
-                />
-              </div>
-            </TooltipTrigger>
-            <TooltipPortal>
-              <TooltipContent side="right">
-                <p>{t("menu.settings")}</p>
-              </TooltipContent>
-            </TooltipPortal>
-          </Tooltip>
+        <Trigger
+          aria-label={t("menu.moreOptions")}
+          className="flex size-8 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-secondary hover:text-foreground"
+        >
+          <LuEllipsis className="size-5" />
         </Trigger>
         <Content
           style={
@@ -277,51 +241,44 @@ export default function GeneralSettings({
               !isDesktop && "p-2",
             )}
           >
-            {isMobile && (
-              <div className="mb-2">
-                <DropdownMenuLabel>
-                  {t("menu.user.current", {
-                    user: profile?.username || t("menu.user.anonymous"),
-                  })}{" "}
-                  {t("role." + profile?.role) &&
-                    `(${t("role." + profile?.role)})`}
-                </DropdownMenuLabel>
-                <DropdownMenuSeparator
-                  className={isDesktop ? "mt-3" : "mt-1"}
-                />
-                {config?.auth?.enabled !== false &&
-                  profile?.username &&
-                  profile.username !== "anonymous" && (
-                    <MenuItem
-                      className={
-                        isDesktop
-                          ? "cursor-pointer"
-                          : "flex items-center p-2 text-sm"
-                      }
-                      aria-label={t("menu.user.setPassword", { ns: "common" })}
-                      onClick={() => setPasswordDialogOpen(true)}
-                    >
-                      <LuSquarePen className="mr-2 size-4" />
-                      <span>
-                        {t("menu.user.setPassword", { ns: "common" })}
-                      </span>
-                    </MenuItem>
-                  )}
-                <MenuItem
-                  className={
-                    isDesktop
-                      ? "cursor-pointer"
-                      : "flex items-center p-2 text-sm"
-                  }
-                  aria-label={t("menu.user.logout", { ns: "common" })}
-                >
-                  <a className="flex" href={logoutUrl}>
-                    <LuLogOut className="mr-2 size-4" />
-                    <span>{t("menu.user.logout", { ns: "common" })}</span>
-                  </a>
-                </MenuItem>
-              </div>
-            )}
+            <div className="mb-2">
+              <DropdownMenuLabel>
+                {t("menu.user.current", {
+                  user: profile?.username || t("menu.user.anonymous"),
+                })}{" "}
+                {t("role." + profile?.role) &&
+                  `(${t("role." + profile?.role)})`}
+              </DropdownMenuLabel>
+              <DropdownMenuSeparator className={isDesktop ? "mt-3" : "mt-1"} />
+              {config?.auth?.enabled !== false &&
+                profile?.username &&
+                profile.username !== "anonymous" && (
+                  <MenuItem
+                    className={
+                      isDesktop
+                        ? "cursor-pointer"
+                        : "flex items-center p-2 text-sm"
+                    }
+                    aria-label={t("menu.user.setPassword", { ns: "common" })}
+                    onClick={() => setPasswordDialogOpen(true)}
+                  >
+                    <LuSquarePen className="mr-2 size-4" />
+                    <span>{t("menu.user.setPassword", { ns: "common" })}</span>
+                  </MenuItem>
+                )}
+              <MenuItem
+                className={
+                  isDesktop ? "cursor-pointer" : "flex items-center p-2 text-sm"
+                }
+                asChild
+                aria-label={t("menu.user.logout", { ns: "common" })}
+              >
+                <a className="flex" href={logoutUrl}>
+                  <LuLogOut className="mr-2 size-4" />
+                  <span>{t("menu.user.logout", { ns: "common" })}</span>
+                </a>
+              </MenuItem>
+            </div>
             {isAdmin && (
               <>
                 <DropdownMenuLabel>{t("menu.system")}</DropdownMenuLabel>
@@ -506,44 +463,21 @@ export default function GeneralSettings({
                 </>
               )}
             </DropdownMenuGroup>
-            {isMobile && isAdmin && (
+            {features.length > 0 && (
               <>
                 <DropdownMenuLabel className="mt-1">
                   {t("menu.features")}
                 </DropdownMenuLabel>
                 <DropdownMenuSeparator />
-                <DropdownMenuGroup className="flex flex-col">
-                  {config?.face_recognition.enabled && (
-                    <Link to="/faces">
-                      <MenuItem
-                        className="flex w-full items-center p-2 text-sm"
-                        aria-label={t("menu.faceLibrary")}
-                      >
-                        <LuScanFace className="mr-2 size-4" />
-                        <span>{t("menu.faceLibrary")}</span>
-                      </MenuItem>
-                    </Link>
-                  )}
-                  <Link to="/classification">
-                    <MenuItem
-                      className="flex w-full items-center p-2 text-sm"
-                      aria-label={t("menu.classification")}
-                    >
-                      <MdCategory className="mr-2 size-4" />
-                      <span>{t("menu.classification")}</span>
+                <DropdownMenuGroup>
+                  {features.map(({ id, url, title, icon: Icon }) => (
+                    <MenuItem key={id} asChild>
+                      <Link to={url} className="flex items-center p-2 text-sm">
+                        <Icon className="mr-2 size-4" />
+                        {t(title)}
+                      </Link>
                     </MenuItem>
-                  </Link>
-                  {hasChatAgent && (
-                    <Link to="/chat">
-                      <MenuItem
-                        className="flex w-full items-center p-2 text-sm"
-                        aria-label={t("menu.chat")}
-                      >
-                        <LuMessageSquare className="mr-2 size-4" />
-                        <span>{t("menu.chat")}</span>
-                      </MenuItem>
-                    </Link>
-                  )}
+                  ))}
                 </DropdownMenuGroup>
               </>
             )}

@@ -183,7 +183,7 @@ test.describe("Review card without a preview: desktop @medium", () => {
     await frigateApp.goto("/review");
 
     const thumbnail = frigateApp.page.locator(
-      'img[src*="review-noprev-001-thumb"]',
+      '.review-item img[src*="review-noprev-001-thumb"]',
     );
     await expect(thumbnail).toBeVisible({ timeout: 15_000 });
 

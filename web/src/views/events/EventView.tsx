@@ -1,4 +1,5 @@
-import Logo from "@/components/Logo";
+import GroupedReview, { type GroupedReviewProps } from "./GroupedReview";
+import { LuLayers } from "react-icons/lu";
 import NewReviewData from "@/components/dynamic/NewReviewData";
 import CalendarFilterButton from "@/components/filter/CalendarFilterButton";
 import ReviewActionGroup from "@/components/filter/ReviewActionGroup";
@@ -100,7 +101,7 @@ import MotionPreviewsPane from "./MotionPreviewsPane";
 import { EmptyCard } from "@/components/card/EmptyCard";
 import { EmptyCardData } from "@/types/card";
 
-type EventViewProps = {
+export type EventViewProps = {
   reviewItems?: SegmentedReviewData;
   currentReviewItems: ReviewSegment[] | null;
   reviewSummary?: ReviewSummary;
@@ -146,8 +147,9 @@ export default function EventView({
   setMotionSearchCamera,
   pullLatestData,
   updateFilter,
-}: EventViewProps) {
-  const { t } = useTranslation(["views/events"]);
+  ...groupedProps
+}: EventViewProps & GroupedReviewProps) {
+  const { t } = useTranslation(["views/events", "views/groupedReview"]);
   const { data: config } = useSWR<FrigateConfig>("config");
   const contentRef = useRef<HTMLDivElement | null>(null);
 
@@ -240,7 +242,6 @@ export default function EventView({
           timelineType: detail ? "detail" : undefined,
         });
 
-        review.has_been_reviewed = true;
         markItemAsReviewed(review);
       }
     },
@@ -289,7 +290,7 @@ export default function EventView({
                 position: "top-center",
                 action: (
                   <a
-                    href={`${baseUrl}export`}
+                    href={`${baseUrl}export?section=exports`}
                     target="_blank"
                     rel="noopener noreferrer"
                   >
@@ -366,16 +367,47 @@ export default function EventView({
     return <ActivityIndicator />;
   }
 
+  if (!groupedProps.timeline && severity !== "significant_motion") {
+    return (
+      <GroupedReview
+        {...groupedProps}
+        reviews={reviewItems?.all}
+        config={config}
+        reviewSummary={reviewSummary}
+        recordingsSummary={recordingsSummary}
+        filter={filter}
+        filterList={reviewFilterList}
+        updateFilter={updateFilter}
+        relevantPreviews={relevantPreviews}
+        timeRange={timeRange}
+        onOpenRecording={onOpenRecording}
+        showReviewed={showReviewed}
+        setShowReviewed={setShowReviewed}
+        onExport={exportReview}
+        pullLatestData={pullLatestData}
+      />
+    );
+  }
+
   return (
     <div className="flex size-full flex-col pt-2 md:py-2">
       <Toaster closeButton={true} />
       {!motionPreviewsOpen && (
         <div className="relative mb-2 flex h-11 items-center justify-between pl-2 pr-2 md:pl-3">
-          {isMobile && (
-            <Logo className="absolute inset-x-1/2 h-8 -translate-x-1/2" />
-          )}
+          <Button
+            size="sm"
+            className="px-2"
+            aria-label={t("groupsView", { ns: "views/groupedReview" })}
+            title={t("groupsView", { ns: "views/groupedReview" })}
+            onClick={() => {
+              groupedProps.setTimeline(false);
+              groupedProps.setGroupedSeverity("all");
+            }}
+          >
+            <LuLayers />
+          </Button>
           <ToggleGroup
-            className="*:rounded-md *:px-3 *:py-4"
+            className="ml-1 mr-auto *:rounded-md *:px-2 *:py-4 md:*:px-3"
             type="single"
             size="sm"
             value={severityToggle}
@@ -914,7 +946,7 @@ function DetectionReview({
             (itemsToReview ?? 0) > 0 && (
               <div className="col-span-full flex items-center justify-center">
                 <Button
-                  className="text-balance text-white"
+                  className="text-balance"
                   aria-label={t("markTheseItemsAsReviewed")}
                   variant="select"
                   onClick={() => {

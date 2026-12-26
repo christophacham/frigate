@@ -95,7 +95,7 @@ export default function ReviewCard({
             position: "top-center",
             action: (
               <a
-                href={`${baseUrl}export`}
+                href={`${baseUrl}export?section=exports`}
                 target="_blank"
                 rel="noopener noreferrer"
               >

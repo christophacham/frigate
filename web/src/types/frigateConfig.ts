@@ -224,6 +224,7 @@ export interface CameraConfig {
   record: {
     enabled: boolean;
     enabled_in_config: boolean;
+    continuous?: { days: number };
     alerts: {
       post_capture: number;
       pre_capture: number;

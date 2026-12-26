@@ -444,10 +444,26 @@ export default function LivePlayer({
         }
       }}
       data-camera={cameraConfig.name}
+      role={onClick ? "button" : undefined}
+      aria-label={onClick ? cameraName : undefined}
+      tabIndex={onClick ? 0 : undefined}
+      onKeyDown={
+        onClick
+          ? (e) => {
+              if (
+                e.target === e.currentTarget &&
+                (e.key === "Enter" || e.key === " ")
+              ) {
+                e.preventDefault();
+                onClick();
+              }
+            }
+          : undefined
+      }
       className={cn(
         // the card owns the corner: overflow-hidden clips the stream, the still
         // image, and every overlay to this one radius so they stay concentric
-        "relative flex w-full cursor-pointer justify-center overflow-hidden rounded-lg outline md:rounded-2xl",
+        "relative flex w-full cursor-pointer justify-center overflow-hidden rounded-lg outline",
         activeTracking &&
           ((showStillWithoutActivity && !liveReady) || liveReady)
           ? "shadow-severity_alert outline-[3px] outline-severity_alert"
@@ -631,16 +647,24 @@ export default function LivePlayer({
         </div>
       )}
 
+      {(alwaysShowCameraName ||
+        (offline && showStillWithoutActivity) ||
+        !cameraEnabled) && (
+        <div className="pointer-events-none absolute inset-x-0 bottom-0 z-10 flex items-center gap-1.5 bg-gradient-to-t from-black/90 to-transparent px-2 pb-1.5 pt-7 text-xs font-semibold text-white md:gap-2 md:px-3 md:pb-2 md:text-sm">
+          <span
+            className={cn(
+              "size-1.5 shrink-0 rounded-full md:size-2",
+              !cameraEnabled
+                ? "bg-gray-400"
+                : offline
+                  ? "bg-danger"
+                  : "bg-emerald-300",
+            )}
+          />
+          <span className="truncate smart-capitalize">{cameraName}</span>
+        </div>
+      )}
       <div className="absolute right-2 top-2 flex items-center gap-3">
-        {(alwaysShowCameraName ||
-          (offline && showStillWithoutActivity) ||
-          !cameraEnabled) && (
-          <Chip
-            className={`z-0 flex items-start justify-between space-x-1 bg-gray-500 bg-gradient-to-br from-gray-400 to-gray-500 text-xs capitalize`}
-          >
-            {cameraName}
-          </Chip>
-        )}
         {autoLive &&
           !offline &&
           activeMotion &&

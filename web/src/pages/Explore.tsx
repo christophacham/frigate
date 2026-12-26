@@ -70,7 +70,7 @@ export default function Explore() {
 
   const [defaultView, setDefaultView, defaultViewLoaded] = useUserPersistence(
     "exploreDefaultView",
-    "summary",
+    "grid",
   );
 
   const timezone = useTimezone(config);
@@ -232,7 +232,7 @@ export default function Explore() {
     return [url, { ...params, limit: API_LIMIT }];
   };
 
-  const { data, size, setSize, isValidating, mutate } = useSWRInfinite<
+  const { data, size, setSize, isValidating, mutate, error } = useSWRInfinite<
     SearchResult[]
   >(getKey, {
     revalidateFirstPage: true,
@@ -241,13 +241,13 @@ export default function Explore() {
     onError: (error) => {
       toast.error(
         t("fetchingTrackedObjectsFailed", {
-          errorMessage: error.response.data.message,
+          errorMessage: error.response?.data?.message ?? error.message,
         }),
         {
           position: "top-center",
         },
       );
-      if (error.response.status === 404) {
+      if (error.response?.status === 404) {
         // reset all filters if 404
         setSearchFilter({});
       }
@@ -265,10 +265,9 @@ export default function Explore() {
       return true;
     });
   }, [data]);
-  const isLoadingInitialData = !data && !isValidating;
+  const isLoadingInitialData = !!searchQuery && !data && !error;
   const isLoadingMore =
-    isLoadingInitialData ||
-    (size > 0 && data && typeof data[size - 1] === "undefined");
+    size > 0 && data && typeof data[size - 1] === "undefined";
   const isEmpty = data?.[0]?.length === 0;
   const isReachingEnd =
     isEmpty || (data && data[data.length - 1]?.length < API_LIMIT);
@@ -543,7 +542,7 @@ export default function Explore() {
           searchTerm={searchTerm}
           searchFilter={searchFilter}
           searchResults={searchResults}
-          isLoading={(isLoadingInitialData || isLoadingMore) ?? true}
+          isLoading={isLoadingInitialData || !!isLoadingMore}
           isValidating={isValidating}
           hasMore={!isReachingEnd}
           columns={gridColumns}

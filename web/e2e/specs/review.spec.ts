@@ -15,13 +15,14 @@ import {
 } from "../helpers/overlay-interaction";
 
 test.describe("Review — severity tabs @critical", () => {
-  test("tabs render with Alerts default-on", async ({ frigateApp }) => {
+  test("tabs render with all severities selected", async ({ frigateApp }) => {
     await frigateApp.goto("/review");
     const review = new ReviewPage(frigateApp.page, !frigateApp.isMobile);
     await expect(review.alertsTab).toBeVisible({ timeout: 10_000 });
     await expect(review.detectionsTab).toBeVisible();
     await expect(review.motionTab).toBeVisible();
-    await expect(review.alertsTab).toHaveAttribute("data-state", "on");
+    await expect(review.allTab).toHaveAttribute("data-state", "on");
+    await expect(review.alertsTab).toHaveAttribute("data-state", "off");
   });
 
   test("clicking Detections flips data-state", async ({ frigateApp }) => {
@@ -59,7 +60,7 @@ test.describe("Review — severity tabs @critical", () => {
     await frigateApp.goto("/review");
     const review = new ReviewPage(frigateApp.page, !frigateApp.isMobile);
     await expect(review.alertsTab).toBeVisible({ timeout: 10_000 });
-    await expect(review.alertsTab).toHaveAttribute("data-state", "on");
+    await expect(review.allTab).toHaveAttribute("data-state", "on");
     await review.detectionsTab.click();
     await expect(review.detectionsTab).toHaveAttribute("data-state", "on");
     await expect(review.alertsTab).toHaveAttribute("data-state", "off");
@@ -80,7 +81,7 @@ test.describe("Review — filters (desktop) @critical", () => {
     await expect(review.camerasFilterTrigger).toBeVisible({ timeout: 5_000 });
     await review.camerasFilterTrigger.click();
     await expect(review.filterOverlay).toBeVisible({ timeout: 3_000 });
-    await expect(frigateApp.page.getByText("Front Door")).toBeVisible();
+    await expect(review.filterOverlay.getByText("Front Door")).toBeVisible();
   });
 
   test("closing the Cameras popover with Escape leaves body interactive", async ({
@@ -168,27 +169,14 @@ test.describe("Review — filters (desktop) @critical", () => {
     await frigateApp.page.keyboard.press("Escape");
   });
 
-  test("Show Reviewed switch flips its checked state", async ({
-    frigateApp,
-  }) => {
-    // "Show Reviewed" is a Radix Switch (role=switch), not a button.
-    // It filters review data client-side; it does not trigger a new
-    // /api/review network request. Verify the switch state toggles.
+  test("Unreviewed filters the queue", async ({ frigateApp }) => {
     await frigateApp.goto("/review");
-    const showReviewedSwitch = frigateApp.page.getByRole("switch", {
-      name: /show reviewed/i,
-    });
-    await expect(showReviewedSwitch).toBeVisible({ timeout: 5_000 });
-
-    // Record initial checked state and click to toggle
-    const initialChecked =
-      await showReviewedSwitch.getAttribute("aria-checked");
-    await showReviewedSwitch.click();
-    const flippedChecked = initialChecked === "true" ? "false" : "true";
-    await expect(showReviewedSwitch).toHaveAttribute(
-      "aria-checked",
-      flippedChecked,
-    );
+    const review = new ReviewPage(frigateApp.page, true);
+    await expect(review.showReviewedToggle).not.toBeChecked();
+    await expect(review.allTab).toContainText("4");
+    await review.showReviewedToggle.click();
+    await expect(review.showReviewedToggle).toBeChecked();
+    await expect(review.allTab).toContainText("3");
   });
 });
 
@@ -275,12 +263,7 @@ test.describe("Review select all @high @mobile", () => {
 
     await frigateApp.goto("/review");
     const review = new ReviewPage(frigateApp.page, false);
-    const thumbnail = review.reviewItems.first().locator("img").first();
-    await expect(thumbnail).toBeVisible({ timeout: 10_000 });
-
-    // The mobile project uses an iOS user agent, where a long press
-    // (touchstart held past the use-contextmenu delay) starts selection.
-    await thumbnail.dispatchEvent("touchstart");
+    await review.longPressFirstItem();
     await expect(frigateApp.page.getByText(/1.*selected/i)).toBeVisible({
       timeout: 5_000,
     });

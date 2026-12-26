@@ -26,6 +26,8 @@ import {
   RECORDING_REVIEW_LINK_PARAM,
 } from "@/utils/recordingReviewUrl";
 import EventView from "@/views/events/EventView";
+import type { ReviewPosition } from "@/views/events/GroupedReview";
+import { useSearchParams } from "react-router-dom";
 import MotionSearchView from "@/views/motion-search/MotionSearchView";
 import { RecordingView } from "@/views/recording/RecordingView";
 import { useFrigateReviews } from "@/api/ws";
@@ -36,7 +38,7 @@ import { toast } from "sonner";
 import useSWR from "swr";
 
 export default function Events() {
-  const { t } = useTranslation(["views/events"]);
+  const { t } = useTranslation(["views/events", "views/groupedReview"]);
 
   const { data: config } = useSWR<FrigateConfig>("config", {
     revalidateOnFocus: false,
@@ -46,15 +48,20 @@ export default function Events() {
 
   // recordings viewer
 
-  const [severity, setSeverity] = useOverlayState<ReviewSeverity>(
+  const [severity, setSeverity] = useOverlayState<ReviewSeverity | "all">(
     "severity",
-    "alert",
+    "all",
   );
+  const [position, setPosition] = useState<ReviewPosition>({});
+  const [timeline, setTimeline] = useState(false);
 
   const [showReviewed, setShowReviewed] = useUserPersistence(
     "showReviewed",
-    false,
+    true,
   );
+  // Live includes reviewed activity. Open its links without hiding the target
+  // or overwriting the user's usual queue preference.
+  const [includeLinkedActivity, setIncludeLinkedActivity] = useState(false);
 
   const [recording, setRecording] = useOverlayState<
     RecordingStartingPoint | undefined
@@ -189,13 +196,51 @@ export default function Events() {
   const [reviewFilter, setReviewFilter, reviewSearchParams] =
     useApiFilter<ReviewFilter>();
 
-  useSearchEffect("cameras", (cameras: string) => {
+  // Consume all Live links together so one filter cannot overwrite another.
+  const [params, setParams] = useSearchParams();
+  useEffect(() => {
+    const keys = [
+      "cameras",
+      "group",
+      "labels",
+      "zones",
+      "day",
+      "hour",
+      "focus",
+    ];
+    if (!config || !keys.some((key) => params.has(key))) return;
+
+    const list = (key: string) => params.get(key)?.split(",").filter(Boolean);
+    const group = config.camera_groups?.[params.get("group") ?? ""];
+    const date = new Date(Number(params.get("day")) * 1000);
+    const hour = Number(params.get("hour"));
     setReviewFilter({
-      ...reviewFilter,
-      cameras: cameras.includes(",") ? cameras.split(",") : [cameras],
+      ...(params.has("day") &&
+      !isNaN(date.getTime()) &&
+      date.getTime() <= Date.now()
+        ? getReviewDayBounds(date)
+        : {}),
+      cameras:
+        list("cameras") ??
+        (group?.cameras.some((cam) => cam !== "birdseye")
+          ? group.cameras
+          : undefined),
+      labels: list("labels"),
+      zones: list("zones"),
     });
-    return true;
-  });
+    setTimeline(false);
+    setIncludeLinkedActivity(params.has("focus") || params.has("hour"));
+    setPosition({
+      focusId: params.get("focus") ?? undefined,
+      hour:
+        params.has("hour") && Number.isInteger(hour) && hour >= 0 && hour < 24
+          ? hour
+          : undefined,
+    });
+    const next = new URLSearchParams(params);
+    keys.forEach((key) => next.delete(key));
+    setParams(next, { replace: true });
+  }, [config, getReviewDayBounds, params, setParams, setReviewFilter]);
 
   const reviewCamerasParam = useMemo(() => {
     const selected: string | undefined = reviewSearchParams["cameras"];
@@ -209,41 +254,6 @@ export default function Events() {
       .filter((camera) => selectedCameras.has(camera))
       .join(",");
   }, [reviewCameras, reviewSearchParams]);
-
-  useSearchEffect("labels", (labels: string) => {
-    setReviewFilter({
-      ...reviewFilter,
-      labels: labels.includes(",") ? labels.split(",") : [labels],
-    });
-    return true;
-  });
-
-  useSearchEffect("zones", (zones: string) => {
-    setReviewFilter({
-      ...reviewFilter,
-      zones: zones.includes(",") ? zones.split(",") : [zones],
-    });
-    return true;
-  });
-
-  useSearchEffect("group", (reviewGroup) => {
-    if (config && reviewGroup && reviewGroup != "default") {
-      const group = config.camera_groups[reviewGroup];
-      const isBirdseyeOnly =
-        group.cameras.length == 1 && group.cameras[0] == "birdseye";
-
-      if (group && !isBirdseyeOnly) {
-        setReviewFilter({
-          ...reviewFilter,
-          cameras: group.cameras,
-        });
-      }
-
-      return true;
-    }
-
-    return false;
-  });
 
   const onUpdateFilter = useCallback(
     (newFilter: ReviewFilter) => {
@@ -357,14 +367,14 @@ export default function Events() {
     return ["review", params];
   }, [reviewSearchParams, reviewCamerasParam, last24Hours, timezone]);
 
-  const { data: reviews, mutate: updateSegments } = useSWR<ReviewSegment[]>(
-    getKey,
-    reviewSegmentFetcher,
-    {
-      revalidateOnFocus: false,
-      revalidateOnReconnect: false,
-    },
-  );
+  const {
+    data: reviews,
+    mutate: updateSegments,
+    error: reviewError,
+  } = useSWR<ReviewSegment[]>(getKey, reviewSegmentFetcher, {
+    revalidateOnFocus: false,
+    revalidateOnReconnect: false,
+  });
 
   const reviewItems = useMemo<SegmentedReviewData>(() => {
     if (!reviews) {
@@ -402,9 +412,6 @@ export default function Events() {
 
   // update review items in place when a review segment ends
   const reviewUpdate = useFrigateReviews();
-  const [endedReviews, setEndedReviews] = useState(
-    new Map<string, ReviewSegment>(),
-  );
 
   useEffect(() => {
     if (reviewUpdate?.type === "end" && reviews) {
@@ -412,13 +419,15 @@ export default function Events() {
         (data) => {
           if (!data) return data;
           return data.map((seg) =>
-            seg.id === reviewUpdate.after.id ? reviewUpdate.after : seg,
+            seg.id === reviewUpdate.after.id
+              ? {
+                  ...reviewUpdate.after,
+                  has_been_reviewed: seg.has_been_reviewed,
+                }
+              : seg,
           );
         },
         { revalidate: false, populateCache: true },
-      );
-      setEndedReviews((prev) =>
-        new Map(prev).set(reviewUpdate.after.id, reviewUpdate.after),
       );
     }
     // reviews is intentionally excluded - only used to guard against
@@ -426,38 +435,30 @@ export default function Events() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [reviewUpdate, updateSegments]);
 
-  const currentItems = useMemo(() => {
-    if (!reviewItems || !severity) {
-      return null;
-    }
+  // Keep a hover preview in place while it plays, but always use fresh
+  // segment metadata. An explicit bulk review must clear pending cards.
+  const [previewed, setPreviewed] = useState<Set<string>>(() => new Set());
+  useEffect(() => {
+    setPreviewed(new Set());
+  }, [severity, reviewFilter, showReviewed, timeline, beforeTs]);
 
-    let current;
-
-    if (reviewFilter?.showAll) {
-      current = reviewItems.all;
-    } else {
-      current = reviewItems[severity];
-    }
-
-    if (!current || current.length == 0) {
-      return [];
-    }
-
-    if (!showReviewed) {
-      return current.filter((seg) => !seg.has_been_reviewed);
-    } else {
-      return current;
-    }
-    // only refresh when severity or filter changes
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [severity, reviewFilter, showReviewed, reviewItems?.all.length]);
-
-  // overlay end_time updates onto currentItems without re-running
-  // the has_been_reviewed filter, so hover-reviewed items stay visible
   const displayItems = useMemo(() => {
-    if (!currentItems || endedReviews.size === 0) return currentItems;
-    return currentItems.map((seg) => endedReviews.get(seg.id) ?? seg);
-  }, [currentItems, endedReviews]);
+    if (!reviewItems || !severity) return null;
+    const items = reviewFilter?.showAll
+      ? reviewItems.all
+      : reviewItems[severity === "all" ? "alert" : severity];
+    if (showReviewed || includeLinkedActivity) return items;
+    return items.filter(
+      (item) => !item.has_been_reviewed || previewed.has(item.id),
+    );
+  }, [
+    reviewItems,
+    severity,
+    reviewFilter,
+    showReviewed,
+    includeLinkedActivity,
+    previewed,
+  ]);
 
   // review summary
 
@@ -483,7 +484,8 @@ export default function Events() {
   const reloadData = useCallback(() => {
     setBeforeTs(Date.now() / 1000);
     updateSummary();
-  }, [updateSummary]);
+    if (reviewFilter?.after != undefined) updateSegments();
+  }, [reviewFilter?.after, updateSummary, updateSegments]);
 
   // recordings summary
 
@@ -523,127 +525,51 @@ export default function Events() {
 
   // review status
 
-  const markItemsAsReviewed = useCallback(
-    async (
-      currentItems: ReviewSegment[],
-      itemsToMarkReviewed: ReviewSegment[] | undefined = undefined,
-    ) => {
-      if (currentItems.length == 0) {
-        return;
+  const setItemsReviewed = useCallback(
+    async (ids: string[], reviewed: boolean) => {
+      if (!ids.length) return false;
+      const changed = new Set(ids);
+      try {
+        await axios.post("reviews/viewed", { ids, reviewed });
+      } catch {
+        toast.error(t("updateFailed", { ns: "views/groupedReview" }));
+        return false;
       }
 
-      const severity = currentItems[0].severity;
-      updateSegments(
-        (data: ReviewSegment[] | undefined) => {
-          if (!data) {
-            return data;
-          }
-
-          const newData = [...data];
-
-          newData.forEach((seg) => {
-            if (seg.end_time && seg.severity == severity) {
-              seg.has_been_reviewed = true;
-            }
-          });
-
-          return newData;
-        },
-        { revalidate: false, populateCache: true },
+      await updateSegments(
+        (data) =>
+          data?.map((item) =>
+            changed.has(item.id)
+              ? { ...item, has_been_reviewed: reviewed }
+              : item,
+          ),
+        { revalidate: false },
       );
-
-      const reviewList =
-        itemsToMarkReviewed?.map((seg) => seg.id) ||
-        currentItems?.filter((seg) => seg.end_time)?.map((seg) => seg.id) ||
-        [];
-
-      if (reviewList.length > 0) {
-        await axios.post(`reviews/viewed`, {
-          ids: reviewList,
-          reviewed: true,
-        });
-        reloadData();
-
-        if (reviewSearchParams["after"] != undefined) {
-          updateSegments();
-        }
-      }
+      updateSummary();
+      return true;
     },
-    [reloadData, updateSegments, reviewSearchParams],
+    [t, updateSegments, updateSummary],
+  );
+
+  const markItemsAsReviewed = useCallback(
+    async (items: ReviewSegment[], selected = items) => {
+      const updated = await setItemsReviewed(
+        selected.filter((item) => item.end_time).map((item) => item.id),
+        true,
+      );
+      if (updated) setPreviewed(new Set());
+    },
+    [setItemsReviewed],
   );
 
   const markItemAsReviewed = useCallback(
-    async (review: ReviewSegment) => {
-      const resp = await axios.post(`reviews/viewed`, {
-        ids: [review.id],
-        reviewed: true,
-      });
-
-      if (resp.status == 200) {
-        updateSegments(
-          (data: ReviewSegment[] | undefined) => {
-            if (!data) {
-              return data;
-            }
-
-            const reviewIndex = data.findIndex((item) => item.id == review.id);
-            if (reviewIndex == -1) {
-              return data;
-            }
-
-            const newData = [
-              ...data.slice(0, reviewIndex),
-              { ...data[reviewIndex], has_been_reviewed: true },
-              ...data.slice(reviewIndex + 1),
-            ];
-
-            return newData;
-          },
-          { revalidate: false, populateCache: true },
-        );
-
-        updateSummary(
-          (data: ReviewSummary | undefined) => {
-            if (!data) {
-              return data;
-            }
-
-            const day = new Date(review.start_time * 1000);
-            const today = new Date();
-            today.setHours(0, 0, 0, 0);
-
-            let key;
-            if (day.getTime() > today.getTime()) {
-              key = "last24Hours";
-            } else {
-              key = `${day.getFullYear()}-${("0" + (day.getMonth() + 1)).slice(-2)}-${("0" + day.getDate()).slice(-2)}`;
-            }
-
-            if (!Object.keys(data).includes(key)) {
-              return data;
-            }
-
-            const item = data[key];
-            return {
-              ...data,
-              [key]: {
-                ...item,
-                reviewed_alert:
-                  review.severity == "alert"
-                    ? item.reviewed_alert + 1
-                    : item.reviewed_alert,
-                reviewed_detection:
-                  review.severity == "detection"
-                    ? item.reviewed_detection + 1
-                    : item.reviewed_detection,
-              },
-            };
-          },
-          { revalidate: false, populateCache: true },
-        );
+    (review: ReviewSegment) => {
+      if (!showReviewed) {
+        setPreviewed((prev) => new Set(prev).add(review.id));
       }
+      return setItemsReviewed([review.id], true);
     },
-    [updateSegments, updateSummary],
+    [setItemsReviewed, showReviewed],
   );
 
   // selected items
@@ -662,7 +588,9 @@ export default function Events() {
     }
 
     setStartTime(recording.startTime);
-    const allCameras = reviewFilter?.cameras ?? reviewCameras;
+    const allCameras = reviewFilter?.cameras
+      ? reviewCameras.filter((camera) => reviewFilter.cameras?.includes(camera))
+      : reviewCameras;
 
     return {
       camera: recording.camera,
@@ -673,6 +601,20 @@ export default function Events() {
     // previews will not update after item is selected
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [recording, reviews]);
+
+  if (reviewError && !reviews) {
+    return (
+      <div className="flex size-full flex-col items-center justify-center gap-3">
+        {t("loadFailed", { ns: "views/groupedReview" })}
+        <button
+          className="rounded-md bg-secondary px-3 py-2"
+          onClick={() => updateSegments()}
+        >
+          {t("retry", { ns: "views/groupedReview" })}
+        </button>
+      </div>
+    );
+  }
 
   if (!timezone) {
     return <ActivityIndicator />;
@@ -727,10 +669,20 @@ export default function Events() {
         relevantPreviews={allPreviews}
         timeRange={selectedTimeRange}
         filter={reviewFilter}
-        severity={severity ?? "alert"}
+        severity={severity === "all" ? "alert" : (severity ?? "alert")}
+        groupedSeverity={severity ?? "all"}
+        setGroupedSeverity={setSeverity}
+        timeline={timeline}
+        setTimeline={setTimeline}
+        position={position}
+        setPosition={setPosition}
+        setItemsReviewed={setItemsReviewed}
         startTime={startTime}
-        showReviewed={showReviewed ?? false}
-        setShowReviewed={setShowReviewed}
+        showReviewed={includeLinkedActivity || (showReviewed ?? true)}
+        setShowReviewed={(value) => {
+          setIncludeLinkedActivity(false);
+          setShowReviewed(value);
+        }}
         setSeverity={setSeverity}
         markItemAsReviewed={markItemAsReviewed}
         markItemsAsReviewed={markItemsAsReviewed}

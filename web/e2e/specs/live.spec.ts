@@ -8,6 +8,7 @@
  */
 
 import { test, expect } from "../fixtures/frigate-test";
+import { BASE_CONFIG } from "../fixtures/mock-data/config";
 import { LivePage } from "../pages/live.page";
 import { installWsFrameCapture, waitForWsFrame } from "../helpers/ws-frames";
 import {
@@ -300,9 +301,139 @@ test.describe("Live camera groups @medium", () => {
       },
     });
     await frigateApp.goto("/");
-    const group = frigateApp.page
-      .locator('[aria-label="Camera Groups"]:not([inert] *)')
-      .first();
-    await expect(group.locator("svg")).toBeVisible({ timeout: 10_000 });
+    await frigateApp.page
+      .getByRole("button", { name: "Camera Groups", exact: true })
+      .click();
+    const group = frigateApp.page.getByRole("menuitem", { name: /outdoor/i });
+    await expect(group.locator("svg")).toBeVisible();
+    await group.click();
+    await expect(frigateApp.page.locator("[data-camera]")).toHaveCount(1);
+  });
+});
+
+test.describe("Live wall and recent activity @critical @mobile", () => {
+  test("the six-camera layout fits and links to grouped activity", async ({
+    frigateApp,
+  }) => {
+    const { page } = frigateApp;
+    const template = BASE_CONFIG.cameras.front_door;
+    const extra = Object.fromEntries(
+      ["east", "west", "gate"].map((name) => [
+        name,
+        { ...template, name, friendly_name: name },
+      ]),
+    );
+    const start = Math.floor(Date.now() / 1000) - 7200;
+    const reviews = ["front_door", "garage"].map((camera, i) => ({
+      id: "live-" + i,
+      camera,
+      severity: "alert",
+      start_time: start + i * 15,
+      end_time: start + i * 15 + 10,
+      has_been_reviewed: false,
+      thumb_path: "/clips/review/test.webp",
+      data: { objects: ["person"], audio: [], detections: [], zones: [] },
+    }));
+    if (!frigateApp.isMobile)
+      await page.setViewportSize({ width: 1220, height: 720 });
+    await frigateApp.installDefaults({ config: { cameras: extra }, reviews });
+    await frigateApp.goto("/");
+    const tiles = page.locator("[data-camera]");
+    await expect(tiles).toHaveCount(6);
+    for (const tile of await tiles.all())
+      await expect(tile).toBeInViewport({ ratio: 0.99 });
+    if (frigateApp.isMobile) {
+      await page.setViewportSize({ width: 844, height: 390 });
+      for (const tile of await tiles.all())
+        await expect(tile).toBeInViewport({ ratio: 0.99 });
+      await page.setViewportSize({ width: 390, height: 844 });
+    }
+    const activity = page.getByRole("region", { name: "Recent activity" });
+    await expect(
+      activity.getByRole("link", { name: "Review 2 events" }),
+    ).toBeVisible();
+    await activity.getByRole("link", { name: /person/i }).click();
+    await expect(page.locator(".review-item")).toHaveCount(2);
+    await page.locator('header nav a[href="/"]').click();
+    await page.getByTestId("activity-hours").getByRole("link").first().click();
+    await expect(
+      page
+        .locator("#pageRoot")
+        .locator('button[aria-pressed="true"][aria-label*="alerts"]'),
+    ).toHaveCount(1);
+  });
+  test("Live keeps single-alert playback and explicit per-alert review", async ({
+    frigateApp,
+  }) => {
+    const { page } = frigateApp;
+    const now = Math.floor(Date.now() / 1000);
+    const reviews = [
+      "front_door",
+      "garage",
+      "backyard",
+      "garage",
+      "front_door",
+    ].map((camera, i) => ({
+      id: "alert-" + i,
+      camera,
+      severity: i === 2 ? "detection" : "alert",
+      start_time: now - (i === 4 ? 3700 : i * 30 + 60),
+      end_time: now - (i === 4 ? 3660 : i * 30 + 45),
+      has_been_reviewed: i === 3,
+      thumb_path: "/clips/review/test.webp",
+      data: { objects: ["person"], audio: [], detections: [], zones: [] },
+    }));
+    const changes: unknown[] = [];
+    await frigateApp.installDefaults({ reviews });
+    await page.route("**/api/reviews/viewed", (route) => {
+      changes.push(route.request().postDataJSON());
+      return route.fulfill({ json: { success: true } });
+    });
+    await page.route("**/api/review/*/preview**", (route) =>
+      route.fulfill({ status: 204 }),
+    );
+    await frigateApp.goto("/");
+    const trigger = page.getByRole("button", {
+      name: /latest unreviewed alerts/i,
+    });
+    await expect(trigger).toHaveText("2");
+    await trigger.click();
+    const list = page.getByRole("dialog", {
+      name: /latest unreviewed alerts/i,
+    });
+    await expect(list.getByRole("link")).toHaveCount(2);
+    await expect(list.getByRole("link").first()).toHaveAttribute(
+      "href",
+      "/review?id=alert-0",
+    );
+    expect(changes).toEqual([]);
+    await list
+      .getByRole("button", { name: "Mark as Reviewed" })
+      .first()
+      .click();
+    await expect(list.getByRole("link")).toHaveCount(1);
+    await expect(list.getByRole("link")).toHaveAttribute(
+      "href",
+      "/review?id=alert-1",
+    );
+    expect(changes).toEqual([{ ids: ["alert-0"], reviewed: true }]);
+  });
+  test("camera focus can switch angles and return to the wall", async ({
+    frigateApp,
+  }) => {
+    const { page } = frigateApp;
+    await frigateApp.goto("/");
+    await page.locator('[data-camera="front_door"]').click();
+    await page
+      .getByRole("navigation", { name: "Switch cameras" })
+      .getByRole("link", { name: "Garage" })
+      .click();
+    await expect(page).toHaveURL(/#garage$/);
+    await expect(page.getByRole("link", { name: "Zones" })).toHaveAttribute(
+      "href",
+      "/settings?page=masksAndZones&camera=garage",
+    );
+    await page.getByRole("button", { name: "Go back", exact: true }).click();
+    await expect(page).toHaveURL(/\/$/);
   });
 });

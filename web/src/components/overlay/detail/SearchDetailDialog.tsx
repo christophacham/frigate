@@ -58,6 +58,7 @@ import {
 import { REVIEW_PADDING } from "@/types/review";
 import { capitalizeAll } from "@/utils/stringUtil";
 import useGlobalMutation from "@/hooks/use-global-mutate";
+import BookmarkButton from "@/components/library/BookmarkButton";
 import DetailActionsMenu from "./DetailActionsMenu";
 import {
   DropdownMenu,
@@ -80,7 +81,9 @@ import {
   DrawerTitle,
   DrawerTrigger,
 } from "@/components/ui/drawer";
-import { LuInfo } from "react-icons/lu";
+import { LuInfo, LuVideo } from "react-icons/lu";
+import { Link } from "react-router-dom";
+import MultiExportDialog from "../MultiExportDialog";
 import { TooltipPortal } from "@radix-ui/react-tooltip";
 import { FaPencilAlt } from "react-icons/fa";
 import TextEntryDialog from "@/components/overlay/dialog/TextEntryDialog";
@@ -96,7 +99,7 @@ import { PiSlidersHorizontalBold } from "react-icons/pi";
 import { HiSparkles } from "react-icons/hi";
 import { useAudioTranscriptionProcessState } from "@/api/ws";
 
-const SEARCH_TABS = ["snapshot", "tracking_details"] as const;
+const SEARCH_TABS = ["snapshot", "video", "tracking_details"] as const;
 export type SearchTab = (typeof SEARCH_TABS)[number];
 
 type TabsWithActionsProps = {
@@ -139,7 +142,7 @@ function TabsWithActions({
       <ScrollArea className="flex-1 whitespace-nowrap">
         <div className="mb-2 flex flex-row">
           <ToggleGroup
-            className="*:rounded-md *:px-3 *:py-4"
+            className="*:rounded-md *:px-1.5 *:py-4 *:text-xs lg:*:px-2 lg:*:text-sm"
             type="single"
             size="sm"
             value={pageToggle}
@@ -155,7 +158,7 @@ function TabsWithActions({
                 className="flex scroll-mx-10 items-center justify-between gap-2 text-muted-foreground"
                 value={item}
                 data-nav-item={item}
-                aria-label={`Select ${item}`}
+                aria-label={t(`type.${item}`)}
               >
                 <div className="smart-capitalize">
                   {item === "snapshot"
@@ -170,6 +173,7 @@ function TabsWithActions({
           <ScrollBar orientation="horizontal" className="h-0" />
         </div>
       </ScrollArea>
+      <BookmarkButton item={search} />
       <DetailActionsMenu
         search={search}
         config={config}
@@ -318,28 +322,35 @@ function DialogContentComponent({
   dialogContainer,
   setShowNavigationButtons,
 }: DialogContentComponentProps) {
-  if (page === "tracking_details") {
+  const desktopTabs = isDesktop ? (
+    <TabsWithActions
+      search={search}
+      searchTabs={searchTabs}
+      pageToggle={pageToggle}
+      setPageToggle={setPageToggle}
+      config={config}
+      setSearch={setSearch}
+      setSimilarity={setSimilarity}
+      isPopoverOpen={isPopoverOpen}
+      setIsPopoverOpen={setIsPopoverOpen}
+      dialogContainer={dialogContainer}
+    />
+  ) : undefined;
+  if (page === "video" && search.has_clip) {
+    return (
+      <>
+        {desktopTabs}
+        <VideoTab key={search.id} search={search} />
+      </>
+    );
+  }
+  if (page === "tracking_details" && search.has_clip) {
     return (
       <TrackingDetails
         className={cn(isDesktop ? "size-full" : "flex flex-col gap-4")}
         event={search as unknown as Event}
         isAnnotationSettingsOpen={isPopoverOpen}
-        tabs={
-          isDesktop ? (
-            <TabsWithActions
-              search={search}
-              searchTabs={searchTabs}
-              pageToggle={pageToggle}
-              setPageToggle={setPageToggle}
-              config={config}
-              setSearch={setSearch}
-              setSimilarity={setSimilarity}
-              isPopoverOpen={isPopoverOpen}
-              setIsPopoverOpen={setIsPopoverOpen}
-              dialogContainer={dialogContainer}
-            />
-          ) : undefined
-        }
+        tabs={desktopTabs}
       />
     );
   }
@@ -385,18 +396,7 @@ function DialogContentComponent({
           {snapshotElement}
         </div>
         <div className="flex min-w-0 flex-col gap-4 pr-2">
-          <TabsWithActions
-            search={search}
-            searchTabs={searchTabs}
-            pageToggle={pageToggle}
-            setPageToggle={setPageToggle}
-            config={config}
-            setSearch={setSearch}
-            setSimilarity={setSimilarity}
-            isPopoverOpen={isPopoverOpen}
-            setIsPopoverOpen={setIsPopoverOpen}
-            dialogContainer={dialogContainer}
-          />
+          {desktopTabs}
           <div className="scrollbar-container min-w-0 flex-1 overflow-y-auto overflow-x-hidden px-4">
             <ObjectDetailsTab
               search={search}
@@ -512,14 +512,7 @@ export default function SearchDetailDialog({
       return [];
     }
 
-    const views = [...SEARCH_TABS];
-
-    if (!search.has_clip) {
-      const index = views.indexOf("tracking_details");
-      views.splice(index, 1);
-    }
-
-    return views;
+    return SEARCH_TABS.filter((item) => item === "snapshot" || search.has_clip);
   }, [config, search]);
 
   useEffect(() => {
@@ -681,6 +674,9 @@ export default function SearchDetailDialog({
   );
 }
 
+type CachedEvents =
+  SearchResult | SearchResult[] | SearchResult[][] | undefined;
+
 type ObjectDetailsTabProps = {
   search: SearchResult;
   config?: FrigateConfig;
@@ -717,14 +713,11 @@ function ObjectDetailsTab({
 
   const mutate = useGlobalMutation();
 
-  // Helper to map over SWR cached search results while preserving
-  // either paginated format (SearchResult[][]) or flat format (SearchResult[])
+  // Saved loads individual events. Search uses flat and paginated lists.
   const mapSearchResults = useCallback(
-    (
-      currentData: SearchResult[][] | SearchResult[] | undefined,
-      fn: (event: SearchResult) => SearchResult,
-    ) => {
+    (currentData: CachedEvents, fn: (event: SearchResult) => SearchResult) => {
       if (!currentData) return currentData;
+      if (!Array.isArray(currentData)) return fn(currentData);
       if (Array.isArray(currentData[0])) {
         return (currentData as SearchResult[][]).map((page) => page.map(fn));
       }
@@ -915,7 +908,7 @@ function ObjectDetailsTab({
         }
         mutate(
           (key) => isEventsKey(key),
-          (currentData: SearchResult[][] | SearchResult[] | undefined) =>
+          (currentData: CachedEvents) =>
             mapSearchResults(currentData, (event) =>
               event.id === search.id
                 ? { ...event, data: { ...event.data, description: desc } }
@@ -1014,7 +1007,7 @@ function ObjectDetailsTab({
 
             mutate(
               (key) => isEventsKey(key),
-              (currentData: SearchResult[][] | SearchResult[] | undefined) =>
+              (currentData: CachedEvents) =>
                 mapSearchResults(currentData, (event) =>
                   event.id === search.id
                     ? {
@@ -1085,7 +1078,7 @@ function ObjectDetailsTab({
 
             mutate(
               (key) => isEventsKey(key),
-              (currentData: SearchResult[][] | SearchResult[] | undefined) =>
+              (currentData: CachedEvents) =>
                 mapSearchResults(currentData, (event) =>
                   event.id === search.id
                     ? {
@@ -1171,7 +1164,7 @@ function ObjectDetailsTab({
 
           mutate(
             (key) => isEventsKey(key),
-            (currentData: SearchResult[][] | SearchResult[] | undefined) =>
+            (currentData: CachedEvents) =>
               mapSearchResults(currentData, applyUpdatedAttributes),
             {
               optimisticData: true,
@@ -1276,7 +1269,7 @@ function ObjectDetailsTab({
 
         mutate(
           (key) => isEventsKey(key),
-          (currentData: SearchResult[][] | SearchResult[] | undefined) =>
+          (currentData: CachedEvents) =>
             mapSearchResults(currentData, (event) =>
               event.id === eventId
                 ? { ...event, plus_id: "new_upload" }
@@ -1890,7 +1883,18 @@ type VideoTabProps = {
   search: SearchResult;
 };
 
-export function VideoTab({ search }: VideoTabProps) {
+function VideoTab({ search }: VideoTabProps) {
+  const { t } = useTranslation(["views/library", "common"]);
+  const { data: config } = useSWR<FrigateConfig>("config");
+  const is24Hour = use24HourTime(config);
+  const time = useFormattedTimestamp(
+    search.start_time,
+    is24Hour
+      ? t("time.formattedTimestampMonthDayHourMinute.24hour", { ns: "common" })
+      : t("time.formattedTimestampMonthDayHourMinute.12hour", { ns: "common" }),
+    config?.ui.timezone,
+  );
+  const mutate = useGlobalMutation();
   const clipTimeRange = useMemo(() => {
     const startTime = search.start_time - REVIEW_PADDING;
     const endTime = (search.end_time ?? Date.now() / 1000) + REVIEW_PADDING;
@@ -1901,8 +1905,36 @@ export function VideoTab({ search }: VideoTabProps) {
 
   return (
     <>
-      <span tabIndex={0} className="sr-only" />
-      <GenericVideoPlayer source={source} />
+      <div className="aspect-video max-h-[55dvh] w-full shrink-0 overflow-hidden rounded-lg bg-black">
+        <GenericVideoPlayer source={source} />
+      </div>
+      <div className="flex flex-wrap items-center gap-2">
+        <div className="mr-auto">
+          <CameraNameLabel
+            camera={search.camera}
+            className="font-semibold smart-capitalize"
+          />
+          <p className="text-xs text-muted-foreground">{time}</p>
+        </div>
+        <Button asChild size="sm" className="gap-1">
+          <Link to={`/#${search.camera}`}>
+            <LuVideo />
+            {t("menu.live.title", { ns: "common" })}
+          </Link>
+        </Button>
+        <MultiExportDialog
+          selectedReviews={[search]}
+          onStarted={() => {
+            mutate("exports");
+            mutate("cases");
+            mutate("jobs/export");
+          }}
+        >
+          <Button size="sm" variant="select">
+            {t("exportClip")}
+          </Button>
+        </MultiExportDialog>
+      </div>
     </>
   );
 }

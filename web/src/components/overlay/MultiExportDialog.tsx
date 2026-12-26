@@ -43,6 +43,7 @@ import {
 } from "@/types/export";
 import { FrigateConfig } from "@/types/frigateConfig";
 import { baseUrl } from "@/api/baseUrl";
+import { SearchResult } from "@/types/search";
 import { REVIEW_PADDING, ReviewSegment } from "@/types/review";
 import { resolveCameraName } from "@/hooks/use-camera-friendly-name";
 import { useDateLocale } from "@/hooks/use-date-locale";
@@ -50,8 +51,8 @@ import { useIsAdmin } from "@/hooks/use-is-admin";
 import { formatUnixTimestampToDateTime } from "@/utils/dateUtil";
 
 type MultiExportDialogProps = {
-  selectedReviews: ReviewSegment[];
-  onStarted: () => void;
+  selectedReviews: (ReviewSegment | SearchResult)[];
+  onStarted: (caseId?: string | null) => void;
   children: React.ReactNode;
 };
 
@@ -63,7 +64,11 @@ export default function MultiExportDialog({
   onStarted,
   children,
 }: MultiExportDialogProps) {
-  const { t } = useTranslation(["components/dialog", "common"]);
+  const { t } = useTranslation([
+    "components/dialog",
+    "common",
+    "views/library",
+  ]);
   const locale = useDateLocale();
   const isAdmin = useIsAdmin();
 
@@ -78,6 +83,20 @@ export default function MultiExportDialog({
   const [isExporting, setIsExporting] = useState(false);
 
   const count = selectedReviews.length;
+  const [before, setBefore] = useState(REVIEW_PADDING);
+  const [after, setAfter] = useState(REVIEW_PADDING);
+  const single = count === 1;
+  const title = single
+    ? t("exportClip", { ns: "views/library" })
+    : t("export.multi.title", { count });
+  const description = single
+    ? t("exportHelp", { ns: "views/library" })
+    : isAdmin
+      ? t("export.multi.description")
+      : t("export.multi.descriptionNoCase");
+  const exportLabel = single
+    ? title
+    : t("export.multi.exportButton", { count });
 
   // Resolve a failed batch result back to a human-readable label via the
   // client-provided review id when available. Falls back to item_index and
@@ -132,6 +151,8 @@ export default function MultiExportDialog({
     setCaseSelection(NONE_CASE_OPTION);
     setNewCaseName("");
     setNewCaseDescription("");
+    setBefore(REVIEW_PADDING);
+    setAfter(REVIEW_PADDING);
     setIsExporting(false);
   }, []);
 
@@ -172,10 +193,14 @@ export default function MultiExportDialog({
 
     const items = selectedReviews.map((review) => ({
       camera: review.camera,
-      start_time: review.start_time - REVIEW_PADDING,
-      end_time: (review.end_time ?? Date.now() / 1000) + REVIEW_PADDING,
-      image_path: review.thumb_path || undefined,
-      friendly_name: review.data.metadata?.title?.trim() || undefined,
+      start_time: review.start_time - before,
+      end_time: (review.end_time ?? Date.now() / 1000) + after,
+      image_path:
+        "thumb_path" in review ? review.thumb_path || undefined : undefined,
+      friendly_name:
+        "severity" in review
+          ? review.data.metadata?.title?.trim() || undefined
+          : undefined,
       client_item_id: review.id,
     }));
 
@@ -246,7 +271,7 @@ export default function MultiExportDialog({
       }
 
       if (successful.length > 0) {
-        onStarted();
+        onStarted(exportCaseId);
         setOpen(false);
         resetState();
       }
@@ -269,6 +294,8 @@ export default function MultiExportDialog({
       setIsExporting(false);
     }
   }, [
+    before,
+    after,
     canSubmit,
     caseSelection,
     formatFailureLabel,
@@ -302,6 +329,38 @@ export default function MultiExportDialog({
 
   const body = (
     <div className="flex flex-col gap-4">
+      {single && (
+        <div className="grid grid-cols-2 gap-3">
+          {(["before", "after"] as const).map((side) => (
+            <Select
+              key={side}
+              value={String(side === "before" ? before : after)}
+              onValueChange={(v) =>
+                (side === "before" ? setBefore : setAfter)(Number(v))
+              }
+            >
+              <SelectTrigger
+                aria-label={
+                  side === "before"
+                    ? t("lead", { ns: "views/library" })
+                    : t("tail", { ns: "views/library" })
+                }
+              >
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {[0, REVIEW_PADDING, 10, 30].map((seconds) => (
+                  <SelectItem key={seconds} value={String(seconds)}>
+                    {side === "before"
+                      ? t("secondsBefore", { ns: "views/library", seconds })
+                      : t("secondsAfter", { ns: "views/library", seconds })}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          ))}
+        </div>
+      )}
       {isAdmin && (
         <div className="space-y-2">
           <Label className="text-sm text-secondary-foreground">
@@ -344,11 +403,9 @@ export default function MultiExportDialog({
         variant="select"
         onClick={handleSubmit}
         disabled={!canSubmit}
-        aria-label={t("export.multi.exportButton", { count: count })}
+        aria-label={exportLabel}
       >
-        {isExporting
-          ? t("export.multi.exportingButton")
-          : t("export.multi.exportButton", { count: count })}
+        {isExporting ? t("export.multi.exportingButton") : exportLabel}
       </Button>
     </>
   );
@@ -359,14 +416,8 @@ export default function MultiExportDialog({
         <DialogTrigger asChild>{children}</DialogTrigger>
         <DialogContent className="sm:max-w-md">
           <DialogHeader>
-            <DialogTitle>
-              {t("export.multi.title", { count: count })}
-            </DialogTitle>
-            <DialogDescription>
-              {isAdmin
-                ? t("export.multi.description")
-                : t("export.multi.descriptionNoCase")}
-            </DialogDescription>
+            <DialogTitle>{title}</DialogTitle>
+            <DialogDescription>{description}</DialogDescription>
           </DialogHeader>
           {body}
           <DialogFooter>{footer}</DialogFooter>
@@ -380,12 +431,8 @@ export default function MultiExportDialog({
       <DrawerTrigger asChild>{children}</DrawerTrigger>
       <DrawerContent className="px-4 pb-6">
         <DrawerHeader className="px-0">
-          <DrawerTitle>{t("export.multi.title", { count: count })}</DrawerTitle>
-          <DrawerDescription>
-            {isAdmin
-              ? t("export.multi.description")
-              : t("export.multi.descriptionNoCase")}
-          </DrawerDescription>
+          <DrawerTitle>{title}</DrawerTitle>
+          <DrawerDescription>{description}</DrawerDescription>
         </DrawerHeader>
         {body}
         <DialogFooter className="mt-4">{footer}</DialogFooter>

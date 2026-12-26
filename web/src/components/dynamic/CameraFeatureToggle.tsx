@@ -10,13 +10,13 @@ import ActivityIndicator from "../indicators/activity-indicator";
 
 const variants = {
   primary: {
-    active: "font-bold text-white bg-selected rounded-lg",
+    active: "font-bold text-selected-foreground bg-selected rounded-lg",
     inactive: "text-secondary-foreground bg-secondary rounded-lg",
     disabled:
       "text-secondary-foreground bg-secondary rounded-lg cursor-not-allowed opacity-50",
   },
   overlay: {
-    active: "font-bold text-white bg-selected rounded-full",
+    active: "font-bold text-selected-foreground bg-selected rounded-full",
     inactive:
       "text-primary rounded-full bg-gradient-to-br from-gray-400 to-gray-500 bg-gray-500",
     disabled:
@@ -65,7 +65,7 @@ export default function CameraFeatureToggle({
             disabled
               ? "text-gray-400"
               : isActive
-                ? "text-white"
+                ? "text-selected-foreground"
                 : "text-secondary-foreground",
           )}
         />
@@ -76,7 +76,9 @@ export default function CameraFeatureToggle({
   if (isDesktop) {
     return (
       <Tooltip>
-        <TooltipTrigger disabled={disabled}>{content}</TooltipTrigger>
+        <TooltipTrigger aria-label={title} disabled={disabled}>
+          {content}
+        </TooltipTrigger>
         <TooltipContent side="bottom">
           <p>{title}</p>
         </TooltipContent>

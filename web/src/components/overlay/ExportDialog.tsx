@@ -189,7 +189,11 @@ export default function ExportDialog({
         position: "top-center",
         action: (
           <a
-            href={`${baseUrl}export`}
+            href={
+              exportCaseId
+                ? `${baseUrl}export?caseId=${exportCaseId}`
+                : `${baseUrl}export?section=exports`
+            }
             target="_blank"
             rel="noopener noreferrer"
           >

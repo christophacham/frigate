@@ -95,7 +95,7 @@ export default function CameraImage({
                 ? "h-full w-auto"
                 : "h-auto w-full"
               : "invisible",
-            "rounded-lg md:rounded-2xl",
+            "rounded-lg",
           )}
           onLoad={handleImageLoad}
           onError={onerror}

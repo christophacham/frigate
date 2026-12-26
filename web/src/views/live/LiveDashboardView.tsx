@@ -1,18 +1,11 @@
-import { useFrigateReviews } from "@/api/ws";
-import Logo from "@/components/Logo";
+import { useAutoFrigateStats } from "@/hooks/use-stats";
+import RecentActivity from "./RecentActivity";
+
 import { CameraGroupSelector } from "@/components/filter/CameraGroupSelector";
-import { LiveGridIcon, LiveListIcon } from "@/components/icons/LiveIcons";
-import { AnimatedEventCard } from "@/components/card/AnimatedEventCard";
+
 import BirdseyeLivePlayer from "@/components/player/BirdseyeLivePlayer";
 import LivePlayer from "@/components/player/LivePlayer";
 import { Button } from "@/components/ui/button";
-import { ScrollArea, ScrollBar } from "@/components/ui/scroll-area";
-import {
-  Tooltip,
-  TooltipContent,
-  TooltipProvider,
-  TooltipTrigger,
-} from "@/components/ui/tooltip";
 import { useAllowedCameras } from "@/hooks/use-allowed-cameras";
 import { useUserPersistence } from "@/hooks/use-user-persistence";
 import {
@@ -20,7 +13,7 @@ import {
   CameraConfig,
   FrigateConfig,
 } from "@/types/frigateConfig";
-import { ReviewSegment } from "@/types/review";
+
 import {
   useCallback,
   useContext,
@@ -29,16 +22,16 @@ import {
   useRef,
   useState,
 } from "react";
-import {
-  isDesktop,
-  isMobile,
-  isMobileOnly,
-  isTablet,
-} from "react-device-detect";
+import { isMobile, isMobileOnly, isTablet } from "react-device-detect";
 import useSWR from "swr";
 import DraggableGridLayout from "./DraggableGridLayout";
 import { IoClose } from "react-icons/io5";
-import { LuLayoutDashboard } from "react-icons/lu";
+import {
+  LuLayoutDashboard,
+  LuPanelsTopLeft,
+  LuList,
+  LuGrid2X2,
+} from "react-icons/lu";
 import { cn } from "@/lib/utils";
 import {
   AudioState,
@@ -49,7 +42,7 @@ import {
 } from "@/types/live";
 import { FaCompress, FaExpand } from "react-icons/fa";
 import useCameraLiveMode from "@/hooks/use-camera-live-mode";
-import { useResizeObserver } from "@/hooks/resize-observer";
+
 import LiveContextMenu from "@/components/menu/LiveContextMenu";
 import { useStreamingSettings } from "@/context/streaming-settings-provider";
 import { useTranslation } from "react-i18next";
@@ -82,104 +75,30 @@ export default function LiveDashboardView({
 
   const [mobileLayout, setMobileLayout] = useUserPersistence<"grid" | "list">(
     "live-layout",
-    isDesktop ? "grid" : "list",
+    "grid",
   );
 
   const [isEditMode, setIsEditMode] = useState<boolean>(false);
   const containerRef = useRef<HTMLDivElement>(null);
   const birdseyeContainerRef = useRef<HTMLDivElement>(null);
 
-  // recent events
-
-  const eventUpdate = useFrigateReviews();
   const allowedCameras = useAllowedCameras();
-
-  const alertCameras = useMemo(() => {
-    if (!config) {
-      return null;
-    }
-
-    if (cameraGroup == "default") {
-      return Object.values(config.cameras)
-        .filter((cam) => cam.ui.dashboard && allowedCameras.includes(cam.name))
-        .map((cam) => cam.name)
-        .join(",");
-    }
-
-    if (includeBirdseye && cameras.length == 0) {
-      return Object.values(config.cameras)
-        .filter(
-          (cam) => cam.birdseye.enabled && allowedCameras.includes(cam.name),
-        )
-        .map((cam) => cam.name)
-        .join(",");
-    }
-
-    return cameras
-      .map((cam) => cam.name)
-      .filter((cam) => config.camera_groups[cameraGroup]?.cameras.includes(cam))
-      .join(",");
-  }, [cameras, cameraGroup, config, includeBirdseye, allowedCameras]);
-
-  const { data: allEvents, mutate: updateEvents } = useSWR<ReviewSegment[]>([
-    "review",
-    {
-      limit: 10,
-      severity: "alert",
-      reviewed: 0,
-      cameras: alertCameras,
-    },
-  ]);
-
-  useEffect(() => {
-    if (!eventUpdate) {
-      return;
-    }
-
-    // if event is ended and was saved, update events list
-    if (eventUpdate.after.severity == "alert") {
-      if (
-        eventUpdate.type == "end" ||
-        eventUpdate.type == "new" ||
-        eventUpdate.type == "genai"
-      ) {
-        setTimeout(
-          () => updateEvents(),
-          eventUpdate.type == "end" ? 1000 : 6000,
-        );
-      } else if (
-        eventUpdate.before.data.objects.length <
-        eventUpdate.after.data.objects.length
-      ) {
-        setTimeout(() => updateEvents(), 5000);
-      }
-
-      return;
-    }
-  }, [eventUpdate, updateEvents]);
-
-  const events = useMemo(() => {
-    if (!allEvents) {
-      return [];
-    }
-
-    const date = new Date();
-    date.setHours(date.getHours() - 1);
-    const cutoff = date.getTime() / 1000;
-    return allEvents.filter((event) => event.start_time > cutoff);
-  }, [allEvents]);
-
-  // camera live views
-
-  const [{ height: containerHeight }] = useResizeObserver(containerRef);
-
-  const hasScrollbar = useMemo(() => {
-    if (containerHeight && containerRef.current) {
-      return (
-        containerRef.current.offsetHeight < containerRef.current.scrollHeight
-      );
-    }
-  }, [containerRef, containerHeight]);
+  const stats = useAutoFrigateStats();
+  const online = cameras.filter(
+    (camera) => (stats?.cameras?.[camera.name]?.camera_fps ?? 0) > 0,
+  ).length;
+  const scope =
+    includeBirdseye && !cameras.length
+      ? allowedCameras.filter((name) => config?.cameras[name]?.birdseye.enabled)
+      : cameras.map((camera) => camera.name);
+  const staticGrid = cameraGroup === "default" || isMobileOnly;
+  const tileCount = cameras.length + Number(includeBirdseye);
+  const twoRows =
+    staticGrid &&
+    !fullscreen &&
+    mobileLayout === "grid" &&
+    tileCount >= 5 &&
+    tileCount <= 6;
 
   const [windowVisible, setWindowVisible] = useState(true);
   const visibilityListener = useCallback(() => {
@@ -225,7 +144,7 @@ export default function LiveDashboardView({
   }, []);
 
   const [globalAutoLive] = useUserPersistence("autoLiveView", true);
-  const [displayCameraNames] = useUserPersistence("displayCameraNames", false);
+  const [displayCameraNames] = useUserPersistence("displayCameraNames", true);
 
   const { allGroupsStreamingSettings, setAllGroupsStreamingSettings } =
     useStreamingSettings();
@@ -407,104 +326,118 @@ export default function LiveDashboardView({
 
   return (
     <div
-      className="scrollbar-container size-full select-none overflow-y-auto px-1 pt-2 [scrollbar-gutter:stable] md:p-2"
+      className={cn(
+        "scrollbar-container size-full select-none overflow-y-auto px-3 py-2 sm:px-4",
+        // Two rows of widescreen feeds should leave space for the activity strip.
+        twoRows &&
+          "lg:has-[section]:px-[max(1rem,calc(50%_-_max(28rem,(100dvh_-_18rem)*4/3)))]",
+      )}
       ref={containerRef}
     >
-      {isMobile && (
-        <div className="relative flex h-11 items-center justify-between">
-          <Logo className="absolute inset-x-1/2 h-8 -translate-x-1/2" />
-          <div className="w-[calc(50%-1rem)]">
-            <CameraGroupSelector />
-          </div>
-          {(!cameraGroup || cameraGroup == "default" || isMobileOnly) && (
-            <div className="flex items-center gap-1">
-              <Button
-                className={
-                  mobileLayout == "grid"
-                    ? "bg-blue-900 bg-opacity-60 focus:bg-blue-900 focus:bg-opacity-60"
-                    : "bg-secondary"
-                }
-                aria-label="Use mobile grid layout"
-                size="sm"
-                onClick={() => setMobileLayout("grid")}
-              >
-                <div className="size-5">
-                  <LiveGridIcon layout={mobileLayout} />
-                </div>
-              </Button>
-              <Button
-                className={
-                  mobileLayout == "list"
-                    ? "bg-blue-900 bg-opacity-60 focus:bg-blue-900 focus:bg-opacity-60"
-                    : "bg-secondary"
-                }
-                aria-label="Use mobile list layout"
-                size="sm"
-                onClick={() => setMobileLayout("list")}
-              >
-                <div className="size-5">
-                  <LiveListIcon layout={mobileLayout} />
-                </div>
-              </Button>
-            </div>
-          )}
-          {cameraGroup && cameraGroup !== "default" && isTablet && (
-            <div className="flex items-center gap-1">
-              <Button
+      {!fullscreen && (
+        <div className="mb-2 flex min-h-9 items-center gap-2">
+          <CameraGroupSelector />
+          {stats?.cameras && cameras.length > 0 && (
+            <span className="hidden shrink-0 items-center gap-1.5 text-xs text-muted-foreground min-[360px]:flex">
+              <span
                 className={cn(
-                  isEditMode
-                    ? "bg-selected text-primary"
-                    : "bg-secondary text-secondary-foreground",
+                  "size-1.5 rounded-full",
+                  online === cameras.length
+                    ? "bg-emerald-400"
+                    : "bg-orange-400",
                 )}
-                aria-label="Enter layout editing mode"
-                size="sm"
-                onClick={() =>
-                  setIsEditMode((prevIsEditMode) => !prevIsEditMode)
-                }
-              >
-                {isEditMode ? (
-                  <IoClose className="size-5" />
-                ) : (
-                  <LuLayoutDashboard className="size-5" />
-                )}
-              </Button>
-            </div>
+              />
+              {t("activity.online", { online })}
+            </span>
           )}
+          <div className="ml-auto flex shrink-0 items-center gap-1 rounded-lg bg-secondary p-0.5 empty:hidden">
+            {staticGrid && (
+              <>
+                <Button
+                  variant="ghost"
+                  className={cn(
+                    "size-8 p-0",
+                    mobileLayout === "grid" && "bg-selected/15 text-selected",
+                  )}
+                  aria-pressed={mobileLayout === "grid"}
+                  aria-label={t("activity.grid")}
+                  title={t("activity.grid")}
+                  onClick={() => setMobileLayout("grid")}
+                >
+                  <LuGrid2X2 className="size-4" />
+                </Button>
+                {isMobile && (
+                  <Button
+                    variant="ghost"
+                    className={cn(
+                      "size-8 p-0",
+                      mobileLayout === "list" && "bg-selected/15 text-selected",
+                    )}
+                    aria-label={t("activity.list")}
+                    title={t("activity.list")}
+                    aria-pressed={mobileLayout === "list"}
+                    onClick={() => setMobileLayout("list")}
+                  >
+                    <LuList className="size-4" />
+                  </Button>
+                )}
+                {cameras.length > 0 && (
+                  <Button
+                    variant="ghost"
+                    className="size-8 p-0"
+                    aria-label={t("activity.focus")}
+                    title={t("activity.focus")}
+                    onClick={() => onSelectCamera(cameras[0].name)}
+                  >
+                    <LuPanelsTopLeft className="size-4" />
+                  </Button>
+                )}
+                <Button
+                  variant="ghost"
+                  className="hidden size-8 p-0 sm:flex"
+                  aria-label={t("button.fullscreen", { ns: "common" })}
+                  title={t("button.fullscreen", { ns: "common" })}
+                  onClick={toggleFullscreen}
+                >
+                  <FaExpand className="size-4" />
+                </Button>
+              </>
+            )}
+            {!staticGrid && isTablet && (
+              <Button
+                size="sm"
+                aria-label={t("activity.editLayout")}
+                onClick={() => setIsEditMode(!isEditMode)}
+              >
+                {isEditMode ? <IoClose /> : <LuLayoutDashboard />}
+              </Button>
+            )}
+          </div>
         </div>
       )}
-
       {cameras.length == 0 && !includeBirdseye ? (
         <NoCameraView cameraGroup={cameraGroup} />
       ) : (
         <>
-          {!fullscreen && events && events.length > 0 && (
-            <ScrollArea>
-              <TooltipProvider>
-                <div className="flex items-center gap-2 px-1">
-                  {events.map((event) => {
-                    return (
-                      <AnimatedEventCard
-                        key={event.id}
-                        event={event}
-                        selectedGroup={cameraGroup}
-                        updateEvents={updateEvents}
-                      />
-                    );
-                  })}
-                </div>
-              </TooltipProvider>
-              <ScrollBar orientation="horizontal" />
-            </ScrollArea>
-          )}
-
-          {!cameraGroup || cameraGroup == "default" || isMobileOnly ? (
+          {staticGrid ? (
             <>
               <div
                 className={cn(
-                  "mt-2 grid grid-cols-1 gap-2 px-2 md:gap-4",
-                  mobileLayout == "grid" &&
-                    "grid-cols-2 xl:grid-cols-3 3xl:grid-cols-4",
-                  isMobile && "px-0",
+                  "grid grid-cols-1 gap-1.5 sm:gap-2 lg:gap-2.5",
+                  mobileLayout === "grid" &&
+                    (cameras.length > 1 || includeBirdseye) &&
+                    (tileCount > 4
+                      ? "grid-cols-2 min-[600px]:grid-cols-3"
+                      : "grid-cols-2"),
+                  // Keep the second row's camera names above the fold on
+                  // landscape phones. Two 16:9 rows across three columns
+                  // need 3/8 of the wall width in vertical space.
+                  isMobileOnly &&
+                    twoRows &&
+                    "mx-auto min-[600px]:max-w-[max(30rem,calc((100dvh_-_7rem)*8/3))]",
+                  mobileLayout === "grid" &&
+                    cameras.length > 6 &&
+                    "xl:grid-cols-4",
                 )}
               >
                 {includeBirdseye && birdseyeConfig?.enabled && (
@@ -521,6 +454,7 @@ export default function LiveDashboardView({
                       }
                     })()}
                     ref={birdseyeContainerRef}
+                    data-testid="birdseye-tile"
                   >
                     <BirdseyeLivePlayer
                       birdseyeConfig={birdseyeConfig}
@@ -635,36 +569,15 @@ export default function LiveDashboardView({
                   );
                 })}
               </div>
-              {isDesktop && (
-                <div
-                  className={cn(
-                    "fixed",
-                    isDesktop && "bottom-12 lg:bottom-9",
-                    isMobile && "bottom-12 lg:bottom-16",
-                    hasScrollbar && isDesktop ? "right-6" : "right-3",
-                    "z-50 flex flex-row gap-2",
-                  )}
+              {fullscreen && (
+                <Button
+                  size="icon"
+                  className="fixed bottom-3 right-3 z-50 opacity-70"
+                  onClick={toggleFullscreen}
+                  aria-label={t("button.exitFullscreen", { ns: "common" })}
                 >
-                  <Tooltip>
-                    <TooltipTrigger asChild>
-                      <div
-                        className="cursor-pointer rounded-lg bg-secondary text-secondary-foreground opacity-60 transition-all duration-300 hover:bg-muted hover:opacity-100"
-                        onClick={toggleFullscreen}
-                      >
-                        {fullscreen ? (
-                          <FaCompress className="size-5 md:m-[6px]" />
-                        ) : (
-                          <FaExpand className="size-5 md:m-[6px]" />
-                        )}
-                      </div>
-                    </TooltipTrigger>
-                    <TooltipContent>
-                      {fullscreen
-                        ? t("button.exitFullscreen", { ns: "common" })
-                        : t("button.fullscreen", { ns: "common" })}
-                    </TooltipContent>
-                  </Tooltip>
-                </div>
+                  <FaCompress />
+                </Button>
               )}
             </>
           ) : (
@@ -689,6 +602,7 @@ export default function LiveDashboardView({
               streamMetadata={streamMetadata}
             />
           )}
+          {!fullscreen && !isEditMode && <RecentActivity cameras={scope} />}
         </>
       )}
     </div>

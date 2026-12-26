@@ -180,7 +180,9 @@ test.describe("live stream order and transcoded streams @medium", () => {
       Object.keys(saved.config_data.cameras.front_door.live.streams),
     ).toEqual(["Main", "Sub"]);
   });
+});
 
+test.describe("transcoded stream settings @medium @mobile", () => {
   test("enabling transcoding saves the shown source", async ({
     frigateApp,
   }) => {

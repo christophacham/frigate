@@ -171,6 +171,9 @@
     "reload": "Reload"
   },
   "menu": {
+    "brand": "Frigate",
+    "primary": "Main navigation",
+    "moreOptions": "More options",
     "system": "System",
     "systemMetrics": "Health and Metrics",
     "configuration": "Configuration",
@@ -263,8 +266,9 @@
       }
     },
     "review": "Review",
-    "explore": "Explore",
+    "explore": "Search",
     "export": "Export",
+    "saved": "Saved",
     "actions": "Actions",
     "uiPlayground": "UI Playground",
     "features": "Features",

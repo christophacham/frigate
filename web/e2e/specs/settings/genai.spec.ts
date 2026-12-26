@@ -74,7 +74,7 @@ function roleSwitch(page: Page, role: string) {
   return page.locator(`#root_${ENTRY}_roles-${role}`);
 }
 
-test.describe("genai provider settings @medium", () => {
+test.describe("genai provider settings @medium @mobile", () => {
   test("a saved role the provider cannot confirm stays and is not dirty", async ({
     frigateApp,
   }) => {
@@ -90,14 +90,12 @@ test.describe("genai provider settings @medium", () => {
       },
       { models: ["qwen3-asr"], supports_transcription: false },
     );
+    const models = frigateApp.page.waitForResponse("**/api/genai/models");
     await frigateApp.goto(SETTINGS_URL);
+    await models;
 
     await expect(roleSwitch(frigateApp.page, "transcribe")).toBeVisible();
-    await expect(roleSwitch(frigateApp.page, "transcribe")).toBeChecked();
 
-    // Give any stripping effect time to fire, then confirm the section stayed
-    // clean.
-    await frigateApp.page.waitForTimeout(1000);
     await expect(frigateApp.page.getByText(UNSAVED)).toBeHidden();
     await expect(roleSwitch(frigateApp.page, "transcribe")).toBeChecked();
   });

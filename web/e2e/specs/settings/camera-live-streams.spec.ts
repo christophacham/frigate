@@ -103,7 +103,7 @@ async function streamNameRow(page: Page, name: string) {
   return streamNameInputs(page).nth(names.indexOf(name));
 }
 
-test.describe("camera live playback streams @medium", () => {
+test.describe("camera live playback streams @medium @mobile", () => {
   test("switching cameras updates the stream name field", async ({
     frigateApp,
   }) => {

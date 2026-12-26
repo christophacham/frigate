@@ -32,6 +32,9 @@ import {
 import useOptimisticState from "@/hooks/use-optimistic-state";
 import { isMobile } from "react-device-detect";
 import { FaVideo } from "react-icons/fa";
+import { AdministrationTabs } from "@/components/AdministrationTabs";
+import CameraOverview from "@/views/settings/CameraOverview";
+import ReviewPreferences from "@/views/settings/ReviewPreferences";
 import { CameraConfig, FrigateConfig } from "@/types/frigateConfig";
 import type { ConfigSectionData, JsonObject } from "@/types/configForm";
 import isEqual from "lodash/isEqual";
@@ -468,8 +471,14 @@ function MobileMenuItem({
   );
 }
 
+type OverviewTab = "cameras" | "live" | "review" | "notifications";
+
 export default function Settings() {
-  const { t } = useTranslation(["views/settings"]);
+  const { t } = useTranslation([
+    "views/settings",
+    "views/administration",
+    "common",
+  ]);
   const [page, setPage] = useState<SettingsType>("uiSettings");
   const [pageToggle, setPageToggle] = useOptimisticState(page, setPage, 100);
   const [contentMobileOpen, setContentMobileOpen] = useState(false);
@@ -518,6 +527,16 @@ export default function Settings() {
   // auth and roles
 
   const isAdmin = useIsAdmin();
+  const [showOverview, setShowOverview] = useState(!searchParams.has("page"));
+  const [overviewTab, setOverviewTab] = useState<OverviewTab>("cameras");
+  const activeOverviewTab =
+    !isAdmin && overviewTab === "cameras" ? "live" : overviewTab;
+
+  const openSection = (section: SettingsType) => {
+    setPageToggle(section);
+    setShowOverview(false);
+    if (isMobile) setContentMobileOpen(true);
+  };
 
   // for unmasked go2rtc stream sources
   const { data: rawPaths } = useSWR<{
@@ -1040,6 +1059,7 @@ export default function Settings() {
 
   useSearchEffect("page", (page: string) => {
     if (allSettingsViews.includes(page as SettingsType)) {
+      setShowOverview(false);
       // Restrict viewer to UI settings
       if (
         !isAdmin &&
@@ -1067,7 +1087,7 @@ export default function Settings() {
     const cameraNames = cameras.map((c) => c.name);
     if (cameraNames.includes(camera)) {
       setSelectedCamera(camera);
-      if (isMobile) {
+      if (isMobile && !showOverview) {
         setContentMobileOpen(true);
       }
     }
@@ -1492,6 +1512,122 @@ export default function Settings() {
     ],
   );
 
+  if (showOverview) {
+    const camera = cameras.find((item) => item.name === selectedCamera);
+    return (
+      <div className="flex size-full flex-col gap-4 p-3 md:p-5">
+        <div className="absolute">
+          <Toaster position="top-center" closeButton />
+        </div>
+        <div className="flex items-center justify-between gap-2">
+          <h1 className="text-xl font-semibold tracking-tight md:text-2xl">
+            {t("menu.settings", { ns: "common" })}
+          </h1>
+          <Button
+            size="sm"
+            variant="outline"
+            className="gap-2"
+            onClick={() => setShowOverview(false)}
+          >
+            {hasPendingChanges && (
+              <span className="size-2 rounded-full bg-unsaved" />
+            )}
+            {t("allSettings", { ns: "views/administration" })}
+            <LuChevronRight className="size-4" />
+          </Button>
+        </div>
+        <div className="border-b border-border pb-3">
+          <AdministrationTabs<OverviewTab>
+            value={activeOverviewTab}
+            onChange={setOverviewTab}
+            items={[
+              ...(isAdmin
+                ? [
+                    {
+                      value: "cameras" as const,
+                      label: t("cameras", { ns: "views/administration" }),
+                    },
+                  ]
+                : []),
+              {
+                value: "live",
+                label: t("live", { ns: "views/administration" }),
+              },
+              {
+                value: "review",
+                label: t("review.title", { ns: "views/administration" }),
+              },
+              { value: "notifications", label: t("menu.notifications") },
+            ]}
+          />
+        </div>
+        <div
+          className="scrollbar-container min-h-0 flex-1 overflow-y-auto"
+          key={activeOverviewTab}
+        >
+          {activeOverviewTab === "cameras" && isAdmin && (
+            <>
+              <div className="mb-4 flex items-center justify-between gap-2">
+                <CameraSelectButton
+                  allCameras={cameras}
+                  selectedCamera={selectedCamera}
+                  setSelectedCamera={setSelectedCamera}
+                  cameraEnabledStates={cameraEnabledStates}
+                  currentPage="uiSettings"
+                  showName
+                />
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => openSection("cameraManagement")}
+                >
+                  {t("menu.cameraManagement")}
+                </Button>
+              </div>
+              {camera ? (
+                <CameraOverview
+                  key={camera.name}
+                  camera={camera}
+                  openSection={openSection}
+                />
+              ) : config ? (
+                <p className="text-sm text-muted-foreground">
+                  {t("configForm.camera.noCameras")}
+                </p>
+              ) : (
+                <ActivityIndicator />
+              )}
+            </>
+          )}
+          {activeOverviewTab === "live" && <UiSettingsView />}
+          {activeOverviewTab === "review" && <ReviewPreferences />}
+          {activeOverviewTab === "notifications" && (
+            <NotificationsSettingsPage
+              onSectionStatusChange={handleSectionStatusChange}
+              pendingDataBySection={pendingDataBySection}
+              onPendingDataChange={handlePendingDataChange}
+              setUnsavedChanges={setUnsavedChanges}
+              isSavingAll={isSavingAll}
+              onSectionSavingChange={handleSectionSavingChange}
+            />
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  const backToOverview = (
+    <Button
+      variant="outline"
+      size="sm"
+      className="gap-1"
+      onClick={() => setShowOverview(true)}
+    >
+      <LuChevronRight className="size-4 rotate-180" />
+      {t("overview", { ns: "views/administration" })}
+    </Button>
+  );
+
   if (isMobile) {
     return (
       <>
@@ -1514,10 +1650,11 @@ export default function Settings() {
                   />
                 </div>
               </div>
-              <div className="flex flex-row items-center">
+              <div className="flex flex-row items-center justify-between">
                 <h2 className="ml-2 text-lg">
                   {t("menu.settings", { ns: "common" })}
                 </h2>
+                {backToOverview}
               </div>
             </div>
 
@@ -1753,8 +1890,9 @@ export default function Settings() {
     <div className="flex h-full flex-col">
       <Toaster position="top-center" closeButton={true} />
       <div className="flex min-h-16 items-center justify-between border-b border-secondary p-3">
-        <div className="mr-2 flex w-full items-center justify-between gap-3">
-          <Heading as="h3" className="mb-0">
+        <div className="mr-2 flex min-w-0 items-center gap-3">
+          {backToOverview}
+          <Heading as="h3" className="mb-0 hidden lg:block">
             {t("menu.settings", { ns: "common" })}
           </Heading>
         </div>
@@ -2049,6 +2187,7 @@ type CameraSelectButtonProps = {
   setSelectedCamera: React.Dispatch<React.SetStateAction<string>>;
   cameraEnabledStates: Record<string, boolean>;
   currentPage: SettingsType;
+  showName?: boolean;
 };
 
 function CameraSelectButton({
@@ -2057,8 +2196,9 @@ function CameraSelectButton({
   setSelectedCamera,
   cameraEnabledStates,
   currentPage,
+  showName = false,
 }: CameraSelectButtonProps) {
-  const { t } = useTranslation(["views/settings"]);
+  const { t } = useTranslation(["views/settings", "views/administration"]);
 
   const [open, setOpen] = useState(false);
 
@@ -2068,12 +2208,13 @@ function CameraSelectButton({
 
   const trigger = (
     <Button
-      className="flex items-center gap-2 bg-selected smart-capitalize hover:bg-selected"
-      aria-label="Select a camera"
+      variant="outline"
+      className="flex min-w-0 items-center gap-2 smart-capitalize"
+      aria-label={t("camera.select", { ns: "views/administration" })}
       size="sm"
     >
-      <FaVideo className="text-background dark:text-primary" />
-      <div className="hidden text-background dark:text-primary md:block">
+      <FaVideo className="shrink-0" />
+      <div className={cn("truncate", !showName && "hidden md:block")}>
         {selectedCamera == undefined ? (
           t("cameraSetting.noCamera")
         ) : (

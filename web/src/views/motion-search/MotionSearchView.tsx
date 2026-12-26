@@ -2,8 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import useSWR from "swr";
 import axios from "axios";
-import { isDesktop, isMobile } from "react-device-detect";
-import Logo from "@/components/Logo";
+import { isDesktop } from "react-device-detect";
 import { FrigateConfig } from "@/types/frigateConfig";
 import { TimeRange } from "@/types/timeline";
 import { RecordingsSummary } from "@/types/review";
@@ -1207,9 +1206,6 @@ export default function MotionSearchView({
 
         {/* Header */}
         <div className="relative mb-2 flex h-11 w-full items-center justify-between px-2">
-          {isMobile && (
-            <Logo className="absolute inset-x-1/2 h-8 -translate-x-1/2" />
-          )}
           {(cameraLocked || onBack) && (
             <div className="flex items-center gap-2">
               <Button

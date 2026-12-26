@@ -2,7 +2,6 @@ import {
   MobilePage,
   MobilePageContent,
   MobilePageHeader,
-  MobilePagePortal,
   MobilePageTitle,
   MobilePageTrigger,
 } from "@/components/mobile/MobilePage";
@@ -90,25 +89,23 @@ export function PlatformAwareSheet({
         <MobilePageTrigger onClick={() => onOpenChange(true)}>
           {trigger}
         </MobilePageTrigger>
-        <MobilePagePortal>
-          <MobilePageContent
-            className="flex h-full flex-col"
-            scrollerRef={scrollerRef}
+        <MobilePageContent
+          className="flex h-full flex-col"
+          scrollerRef={scrollerRef}
+        >
+          <MobilePageHeader
+            className="mx-2"
+            onClose={() => onOpenChange(false)}
           >
-            <MobilePageHeader
-              className="mx-2"
-              onClose={() => onOpenChange(false)}
-            >
-              <MobilePageTitle>{title}</MobilePageTitle>
-            </MobilePageHeader>
-            <div
-              ref={scrollerRef}
-              className={cn("flex-1 overflow-y-auto", contentClassName)}
-            >
-              {content}
-            </div>
-          </MobilePageContent>
-        </MobilePagePortal>
+            <MobilePageTitle>{title}</MobilePageTitle>
+          </MobilePageHeader>
+          <div
+            ref={scrollerRef}
+            className={cn("flex-1 overflow-y-auto", contentClassName)}
+          >
+            {content}
+          </div>
+        </MobilePageContent>
       </MobilePage>
     );
   }

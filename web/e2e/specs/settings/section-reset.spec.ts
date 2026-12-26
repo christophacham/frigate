@@ -48,7 +48,7 @@ const resetToDefault = (page: Page) =>
 const resetToGlobal = (page: Page) =>
   page.getByRole("button", { name: "Reset to Global" });
 
-test.describe("section reset visibility @medium", () => {
+test.describe("section reset visibility @medium @mobile", () => {
   test("global section at its defaults hides reset", async ({ frigateApp }) => {
     await openSettings(frigateApp, "/settings?page=globalRecording");
 

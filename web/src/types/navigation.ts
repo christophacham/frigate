@@ -2,9 +2,9 @@ import { IconType } from "react-icons";
 
 export type NavData = {
   id: number;
-  variant?: "primary" | "secondary";
   icon: IconType;
   title: string;
   url: string;
+  feature?: boolean;
   enabled?: boolean;
 };

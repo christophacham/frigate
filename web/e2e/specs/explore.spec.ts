@@ -34,6 +34,7 @@
  */
 
 import { test, expect } from "../fixtures/frigate-test";
+import events from "../fixtures/mock-data/events.json" with { type: "json" };
 
 // Semantic search config override used by multiple tests. Using model:
 // "genai" (not in JINA_EMBEDDING_MODELS) sets isGenaiEmbeddings=true, which
@@ -93,7 +94,7 @@ test.describe("Explore — filters (desktop) @high", () => {
       "[data-radix-popper-content-wrapper]",
     );
     await expect(popover.first()).toBeVisible({ timeout: 3_000 });
-    await expect(frigateApp.page.getByText("Front Door")).toBeVisible();
+    await expect(popover.first().getByText("Front Door")).toBeVisible();
   });
 
   test("Labels filter lists labels from config", async ({ frigateApp }) => {
@@ -611,5 +612,148 @@ test.describe("Explore — search state in the URL (desktop) @high", () => {
     await expect(page).not.toHaveURL(/is_submitted|has_snapshot/);
     await expect(page).toHaveURL(/search_type=thumbnail/);
     await expect(page).toHaveURL(/query=cat/);
+  });
+});
+
+test.describe("Library @high", () => {
+  test("bulk actions stay above the grid and leave the next event selectable", async ({
+    frigateApp,
+  }) => {
+    const { page } = frigateApp;
+    await frigateApp.goto("/explore?labels=person");
+    const tiles = page.locator("[data-start]");
+    await tiles
+      .first()
+      .locator("img")
+      .click({ modifiers: ["Control"] });
+    const clear = page.getByRole("button", { name: "Unselect", exact: true });
+    await expect(clear).toBeVisible();
+    await expect
+      .poll(async () => {
+        const top = await tiles.first().boundingBox();
+        const toolbar = await clear.boundingBox();
+        return !!top && !!toolbar && toolbar.y + toolbar.height <= top.y;
+      })
+      .toBe(true);
+    await tiles.nth(1).locator("img").click();
+    await expect(page.getByText("2 selected", { exact: true })).toBeVisible();
+    await clear.click();
+    await expect(page.getByLabel("Cameras Filter")).toBeVisible();
+  });
+
+  test("the tracking tab fits beside the video, bookmark and annotation controls", async ({
+    frigateApp,
+  }) => {
+    const { page } = frigateApp;
+    await page.route("**/api/review/event/*", (route) =>
+      route.fulfill({ json: { id: "mock-review" } }),
+    );
+    await frigateApp.goto("/explore");
+    await page.locator("[data-start] img").first().click();
+    const tracking = page.getByLabel("tracking details", { exact: true });
+    await tracking.click();
+    await expect(
+      page.getByRole("button", { name: "Adjust annotation settings" }),
+    ).toBeVisible();
+    // Wait for the timeline response before measuring the settled panel.
+    await expect(
+      page.getByText("No object detail data available."),
+    ).toBeVisible();
+    await expect(tracking).toBeInViewport({ ratio: 0.99 });
+  });
+
+  test("camera and time suggestions narrow the API query without semantic search", async ({
+    frigateApp,
+  }) => {
+    const { page } = frigateApp;
+    await frigateApp.installDefaults({
+      config: { semantic_search: { enabled: false } },
+    });
+    await frigateApp.goto("/explore");
+    const input = page.getByPlaceholder(
+      "Search by camera, object, zone or time",
+    );
+    await input.fill("front");
+    await page
+      .getByRole("option", { name: /front door/i })
+      .first()
+      .click();
+    await expect(page).toHaveURL(/cameras=front_door/);
+    await input.fill("23:59");
+    await page.getByRole("option", { name: "23:59" }).click();
+    await expect(page).toHaveURL(/time_range=23%3A59%2C00%3A00/);
+    await expect(page).toHaveURL(/cameras=front_door/);
+    await page.getByRole("button", { name: "Clear filters" }).click();
+    await expect(page).toHaveURL(/\/explore$/);
+  });
+
+  test("video export uses the chosen context around the event", async ({
+    frigateApp,
+  }) => {
+    const { page } = frigateApp;
+    const event = events[0];
+    await page.route("**/api/exports/batch", (route) =>
+      route.fulfill({
+        json: {
+          export_case_id: null,
+          results: [{ success: true, client_item_id: event.id }],
+          export_ids: ["new-clip"],
+        },
+      }),
+    );
+    await page.route("**/api/review/event/*", (route) =>
+      route.fulfill({ json: { id: "mock-review" } }),
+    );
+    await frigateApp.goto("/explore");
+    await page.locator("[data-start]").first().click();
+    await page.getByLabel("video", { exact: true }).click();
+    await expect(
+      page.getByRole("link", { name: "Live", exact: true }).last(),
+    ).toHaveAttribute("href", "/#front_door");
+    await page
+      .getByRole("button", { name: "Export clip", exact: true })
+      .click();
+    const dialog = page
+      .getByRole("dialog")
+      .filter({ hasText: "Choose how much footage" });
+    await dialog
+      .getByRole("combobox", { name: "Time before the event" })
+      .click();
+    await page.getByRole("option", { name: "10s before" }).click();
+    const request = page.waitForRequest("**/api/exports/batch");
+    await dialog
+      .getByRole("button", { name: "Export clip", exact: true })
+      .click();
+    expect((await request).postDataJSON().items).toEqual([
+      {
+        camera: event.camera,
+        client_item_id: event.id,
+        start_time: event.start_time - 10,
+        end_time: event.end_time + 4,
+      },
+    ]);
+  });
+
+  test("save, reload, and remove a clip without altering the source event", async ({
+    frigateApp,
+  }) => {
+    const { page } = frigateApp;
+    await page.route("**/api/events/event-person-001", (route) =>
+      route.fulfill({ json: events[0] }),
+    );
+    await frigateApp.goto("/explore");
+    const first = page.locator("[data-start]").first();
+    await first.getByRole("button", { name: "Save to clips" }).click();
+    await expect(
+      first.getByRole("button", { name: "Remove from saved clips" }),
+    ).toBeVisible();
+    await frigateApp.goto("/export");
+    await expect(
+      page.getByRole("button", { name: "Export clip" }),
+    ).toBeVisible();
+    await page.getByRole("button", { name: "Remove from saved clips" }).click();
+    await expect(page.getByText("No saved clips yet")).toBeVisible();
+    await page.reload();
+    await expect(page.getByText("No saved clips yet")).toBeVisible();
   });
 });

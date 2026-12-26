@@ -22,6 +22,50 @@ import { ThresholdBarGraph } from "@/components/graph/SystemGraph";
 import { cn } from "@/lib/utils";
 import { useTranslation } from "react-i18next";
 import { CiCircleAlert } from "react-icons/ci";
+import { Progress } from "@/components/ui/progress";
+import { useAutoFrigateStats } from "@/hooks/use-stats";
+
+function HardwareUsage() {
+  const { t } = useTranslation(["views/administration", "views/system"]);
+  const stats = useAutoFrigateStats();
+  const meters = [
+    { label: t("cpu"), value: stats?.cpu_usages?.["frigate.full_system"]?.cpu },
+    ...Object.entries(stats?.gpu_usages ?? {}).flatMap(([device, gpu]) => [
+      { label: device, value: gpu.gpu },
+      {
+        label:
+          device +
+          " · " +
+          t("general.hardwareInfo.gpuMemory", { ns: "views/system" }),
+        value: gpu.mem,
+      },
+    ]),
+  ];
+
+  return (
+    <div className="mb-4 grid gap-4 sm:grid-cols-3">
+      {meters.map(({ label, value }) => {
+        const percent = parseFloat(value ?? "");
+        if (!Number.isFinite(percent)) return null;
+        return (
+          <div key={label} className="space-y-2">
+            <div className="flex justify-between gap-2 text-sm">
+              <span>{label}</span>
+              <span className="font-medium tabular-nums text-selected">
+                {Math.round(percent)}%
+              </span>
+            </div>
+            <Progress
+              aria-label={label}
+              value={Math.min(100, Math.max(0, percent))}
+              className="h-1.5 [&>div]:bg-selected"
+            />
+          </div>
+        );
+      })}
+    </div>
+  );
+}
 
 type GeneralMetricsProps = {
   lastUpdated: number;
@@ -659,6 +703,7 @@ export default function GeneralMetrics({
       />
 
       <div className="scrollbar-container mt-4 flex size-full flex-col overflow-y-auto">
+        {isActive && <HardwareUsage />}
         <div className="text-sm font-medium text-muted-foreground">
           {t("general.detector.title")}
         </div>

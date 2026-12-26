@@ -416,6 +416,40 @@ test.describe("System — Health tab @medium", () => {
     ).toContainText("Failed login attempt for ghost");
   });
 
+  test("repeated detection warnings group by cause without losing camera actions", async ({
+    frigateApp,
+  }) => {
+    await frigateApp.installDefaults({
+      config: RESTREAMED,
+      stats: QUIET_STATS,
+      notices: ["front_door", "garage"].map((scope) => ({
+        ...EVENT_NOTICE,
+        id: "skipped_detections:" + scope,
+        scope,
+        category: "camera",
+        kind: "skipped_detections",
+        params: { pct: 12.5 },
+        link: "/system#cameras",
+      })),
+    });
+    await frigateApp.goto("/system");
+    const summary = frigateApp.page.getByText(
+      "Skipped detections on 2 cameras",
+    );
+    const row = frigateApp.page.getByTestId(
+      "health-problem-notice:skipped_detections:garage",
+    );
+    await expect(summary).toBeVisible();
+    await expect(row).toBeHidden();
+    await summary.click();
+    await expect(
+      row.getByRole("button", { name: "Acknowledge" }),
+    ).toBeVisible();
+    await expect(
+      row.getByRole("link", { name: "Open settings" }),
+    ).toHaveAttribute("href", "/system#cameras");
+  });
+
   test("skipped detections notice links to camera stats", async ({
     frigateApp,
   }) => {

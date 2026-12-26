@@ -61,7 +61,9 @@ test.describe("Auth — viewer restrictions @high", () => {
   test("viewer sees severity tabs on /review", async ({ frigateApp }) => {
     await frigateApp.installDefaults({ profile: viewerProfile() });
     await frigateApp.page.goto("/review");
-    await expect(frigateApp.page.getByLabel("Alerts")).toBeVisible({
+    await expect(
+      frigateApp.page.getByRole("radio", { name: "Alerts", exact: true }),
+    ).toBeVisible({
       timeout: 10_000,
     });
   });
@@ -84,17 +86,21 @@ test.describe("Auth — viewer restrictions @high", () => {
   });
 });
 
-test.describe("Auth — viewer nav restrictions (desktop) @high", () => {
-  test.skip(({ frigateApp }) => frigateApp.isMobile, "Sidebar only on desktop");
-
-  test("viewer sidebar hides admin routes", async ({ frigateApp }) => {
+test.describe("Auth — viewer nav restrictions @high", () => {
+  test("viewer header and menu hide admin routes", async ({ frigateApp }) => {
     await frigateApp.installDefaults({ profile: viewerProfile() });
     await frigateApp.page.goto("/");
     await frigateApp.page.waitForSelector("#pageRoot", { timeout: 10_000 });
-    for (const href of ["/system", "/config", "/logs"]) {
-      await expect(
-        frigateApp.page.locator(`aside a[href='${href}']`),
-      ).toHaveCount(0);
+    await frigateApp.page.getByRole("button", { name: "More options" }).click();
+    for (const href of [
+      "/system",
+      "/config",
+      "/logs",
+      "/faces",
+      "/classification",
+      "/chat",
+    ]) {
+      await expect(frigateApp.page.locator(`a[href='${href}']`)).toHaveCount(0);
     }
   });
 });

@@ -9,7 +9,7 @@ import { cn } from "@/lib/utils";
 import { FrigateConfig } from "@/types/frigateConfig";
 import { SearchFilter, SearchResult, SearchSource } from "@/types/search";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { isDesktop, isMobileOnly } from "react-device-detect";
+import { isMobileOnly } from "react-device-detect";
 import { LuImage, LuSearchX, LuText } from "react-icons/lu";
 import useSWR from "swr";
 import ExploreView from "../explore/ExploreView";
@@ -18,9 +18,10 @@ import useKeyboardListener, {
 } from "@/hooks/use-keyboard-listener";
 import scrollIntoView from "scroll-into-view-if-needed";
 import InputWithTags from "@/components/input/InputWithTags";
-import { ScrollArea, ScrollBar } from "@/components/ui/scroll-area";
 import { formatDateToLocaleString } from "@/utils/dateUtil";
-import SearchThumbnailFooter from "@/components/card/SearchThumbnailFooter";
+import SearchResultActions from "@/components/menu/SearchResultActions";
+import ClipCaption from "@/components/library/ClipCaption";
+import FilterSearch from "./FilterSearch";
 import ExploreSettings from "@/components/settings/SearchSettings";
 import {
   Tooltip,
@@ -65,7 +66,7 @@ export default function SearchView({
   isValidating,
   hasMore,
   columns,
-  defaultView = "summary",
+  defaultView = "grid",
   setSearch,
   setSimilaritySearch,
   setSearchFilter,
@@ -75,7 +76,7 @@ export default function SearchView({
   setColumns,
   setDefaultView,
 }: SearchViewProps) {
-  const { t } = useTranslation(["views/explore"]);
+  const { t } = useTranslation(["views/explore", "views/library"]);
   const contentRef = useRef<HTMLDivElement | null>(null);
   const { data: config } = useSWR<FrigateConfig>("config", {
     revalidateOnFocus: false,
@@ -99,8 +100,7 @@ export default function SearchView({
   // grid
 
   const gridClassName = cn(
-    "grid w-full gap-2 px-1 gap-2 lg:gap-4 md:mx-2",
-    isMobileOnly && "grid-cols-2",
+    "grid w-full grid-cols-2 gap-x-3 gap-y-5 lg:gap-x-4",
     {
       "sm:grid-cols-2": columns <= 2,
       "sm:grid-cols-3": columns === 3,
@@ -326,10 +326,13 @@ export default function SearchView({
     }
   }, [searchResults, exploreEvents]);
 
-  const hasExistingSearch = useMemo(
-    () => searchResults != undefined || searchFilter != undefined,
-    [searchResults, searchFilter],
-  );
+  const summary =
+    defaultView === "summary" &&
+    !searchTerm &&
+    Object.keys(searchFilter ?? {}).length === 0;
+  useEffect(() => {
+    document.title = t("searchTitle", { ns: "views/library" });
+  }, [t]);
 
   // keyboard listener
 
@@ -373,7 +376,7 @@ export default function SearchView({
 
   const onKeyboardShortcut = useCallback(
     (key: string | null, modifiers: KeyModifiers) => {
-      if (inputFocused) {
+      if (inputFocused || (page === "video" && searchDetail)) {
         return false;
       }
 
@@ -405,6 +408,8 @@ export default function SearchView({
       uniqueResults,
       exploreEvents,
       inputFocused,
+      page,
+      searchDetail,
       onSelectAllObjects,
       goToPrevious,
       goToNext,
@@ -512,9 +517,9 @@ export default function SearchView({
   }, [hasMore, isLoading, loadMore]);
 
   return (
-    <div className="flex size-full flex-col pt-2 md:py-2">
-      <Toaster closeButton={true} />
-      <div className="relative">
+    <div className="flex size-full flex-col gap-3 overflow-hidden p-3 md:p-4">
+      <div className="absolute">
+        <Toaster closeButton={true} />
         {searchDetail && (
           <SearchDetailDialog
             search={searchDetail}
@@ -531,241 +536,232 @@ export default function SearchView({
         )}
       </div>
 
-      <div
-        className={cn(
-          "flex flex-col items-start space-y-2 pl-2 pr-2 md:mb-2 md:pl-3 lg:relative lg:h-10 lg:flex-row lg:items-center lg:space-y-0",
-          config?.semantic_search?.enabled
-            ? "justify-between"
-            : "justify-center",
-          isMobileOnly && "mb-2 h-auto flex-wrap gap-2 space-y-0",
-        )}
-      >
-        {(canGoBack || config?.semantic_search?.enabled) && (
-          <div
-            className={cn(
-              "z-[41] flex w-full flex-row items-start gap-2 lg:absolute lg:top-0 lg:w-1/3",
-            )}
+      <div className="flex items-center gap-2">
+        {canGoBack && (
+          <Button
+            size="sm"
+            aria-label={t("label.back", { ns: "common" })}
+            onClick={() => navigate(-1)}
           >
-            {canGoBack && (
-              <Button
-                className="flex shrink-0 items-center gap-2.5 rounded-lg"
-                aria-label={t("label.back", { ns: "common" })}
-                onClick={() => navigate(-1)}
-              >
-                <IoMdArrowRoundBack className="size-5 text-secondary-foreground" />
-                {isDesktop && (
-                  <div className="text-primary">
-                    {t("button.back", { ns: "common" })}
-                  </div>
-                )}
-              </Button>
-            )}
-            {config?.semantic_search?.enabled && (
-              <div className="min-w-0 flex-1">
-                <InputWithTags
-                  inputFocused={inputFocused}
-                  setInputFocused={setInputFocused}
-                  filters={searchFilter ?? {}}
-                  setFilters={setSearchFilter}
-                  search={search}
-                  setSearch={setSearch}
-                  allSuggestions={suggestionsValues}
-                />
-              </div>
-            )}
-          </div>
+            <IoMdArrowRoundBack className="size-5" />
+          </Button>
         )}
-
-        {hasExistingSearch && (
-          <ScrollArea className="w-full whitespace-nowrap lg:ml-[35%]">
-            <div className="flex flex-row gap-2">
-              {selectedObjects.length == 0 ? (
-                <>
-                  <SearchFilterGroup
-                    className={cn(
-                      "w-full justify-between md:justify-start lg:justify-end",
-                    )}
-                    filter={searchFilter}
-                    onUpdateFilter={onUpdateFilter}
-                  />
-                  <ExploreSettings
-                    columns={columns}
-                    setColumns={setColumns}
-                    defaultView={defaultView}
-                    setDefaultView={setDefaultView}
-                    filter={searchFilter}
-                    onUpdateFilter={onUpdateFilter}
-                  />
-                  <ScrollBar orientation="horizontal" className="h-0" />
-                </>
-              ) : (
-                <div
-                  className={cn(
-                    "scrollbar-container flex justify-center gap-2 overflow-x-auto",
-                    "h-10 w-full justify-between md:justify-start lg:justify-end",
-                  )}
-                >
-                  <SearchActionGroup
-                    selectedObjects={selectedObjects}
-                    setSelectedObjects={setSelectedObjects}
-                    pullLatestData={refresh}
-                    onSelectAllObjects={onSelectAllObjects}
-                    totalItems={uniqueResults.length}
-                  />
-                </div>
-              )}
-            </div>
-          </ScrollArea>
+        <h1 className="mr-auto text-xl font-semibold tracking-tight md:text-2xl">
+          {t("searchTitle", { ns: "views/library" })}
+        </h1>
+        {Object.keys(searchFilter ?? {}).length > 0 && (
+          <Button size="sm" variant="ghost" onClick={() => setSearchFilter({})}>
+            {t("clear", { ns: "views/library" })}
+          </Button>
+        )}
+        <ExploreSettings
+          columns={columns}
+          setColumns={setColumns}
+          defaultView={defaultView}
+          setDefaultView={setDefaultView}
+          filter={searchFilter}
+          onUpdateFilter={onUpdateFilter}
+        />
+      </div>
+      <div className="relative z-[41]">
+        {config?.semantic_search?.enabled ? (
+          <InputWithTags
+            inputFocused={inputFocused}
+            setInputFocused={setInputFocused}
+            filters={searchFilter ?? {}}
+            setFilters={setSearchFilter}
+            search={search}
+            setSearch={setSearch}
+            allSuggestions={suggestionsValues}
+          />
+        ) : (
+          config && (
+            <FilterSearch
+              config={config}
+              cameras={allowedCameras}
+              labels={allLabels}
+              zones={allZones}
+              onFocusChange={setInputFocused}
+              onSelect={(values) =>
+                onUpdateFilter({ ...searchFilter, ...values })
+              }
+            />
+          )
         )}
       </div>
-
-      <div
-        ref={contentRef}
-        className="no-scrollbar flex flex-1 flex-wrap content-start gap-2 overflow-y-auto"
-      >
-        {uniqueResults?.length == 0 && !isLoading && (
-          <div className="absolute left-1/2 top-1/2 flex -translate-x-1/2 -translate-y-1/2 flex-col items-center justify-center text-center">
-            <LuSearchX className="size-16" />
-            {t("noTrackedObjects")}
-          </div>
+      <div className="flex flex-wrap items-center gap-2 border-b pb-3">
+        {!selectedObjects.length ? (
+          <>
+            <SearchFilterGroup
+              className="contents"
+              filter={searchFilter}
+              onUpdateFilter={onUpdateFilter}
+            />
+            <Button
+              size="sm"
+              className="md:ml-auto"
+              variant={searchFilter?.has_clip === 1 ? "select" : "default"}
+              aria-pressed={searchFilter?.has_clip === 1}
+              onClick={() =>
+                onUpdateFilter({
+                  ...searchFilter,
+                  has_clip: searchFilter?.has_clip === 1 ? undefined : 1,
+                })
+              }
+            >
+              {t("withClip", { ns: "views/library" })}
+            </Button>
+          </>
+        ) : (
+          <SearchActionGroup
+            selectedObjects={selectedObjects}
+            setSelectedObjects={setSelectedObjects}
+            pullLatestData={refresh}
+            onSelectAllObjects={onSelectAllObjects}
+            totalItems={uniqueResults.length}
+          />
         )}
+      </div>
+      {!summary ? (
+        <div
+          ref={contentRef}
+          className="scrollbar-container relative flex min-h-0 flex-1 flex-wrap content-start gap-2 overflow-y-auto"
+        >
+          {uniqueResults?.length == 0 && !isLoading && (
+            <div className="absolute left-1/2 top-1/2 flex -translate-x-1/2 -translate-y-1/2 flex-col items-center justify-center text-center">
+              <LuSearchX className="size-16" />
+              {t("noTrackedObjects")}
+            </div>
+          )}
 
-        {((isLoading && uniqueResults?.length == 0) || // show on initial load
-          (isValidating && !isLoading)) && // or revalidation
-          (searchTerm || // or change of filter/search term
-            (searchFilter && Object.keys(searchFilter).length !== 0)) && (
+          {(isLoading || isValidating) && !uniqueResults.length && (
             <ActivityIndicator className="absolute left-1/2 top-1/2 z-50 -translate-x-1/2 -translate-y-1/2 rounded-2xl bg-background/80 p-3 dark:bg-background/50" />
           )}
 
-        {uniqueResults && (
-          <div className={gridClassName}>
-            {uniqueResults &&
-              uniqueResults.map((value, index) => {
-                const selected = selectedObjects.includes(value.id);
+          {uniqueResults && (
+            <div className={gridClassName}>
+              {uniqueResults &&
+                uniqueResults.map((value, index) => {
+                  const selected = selectedObjects.includes(value.id);
 
-                return (
-                  <div
-                    key={value.id}
-                    ref={(item) => {
-                      itemRefs.current[index] = item;
-                    }}
-                    data-start={value.start_time}
-                    className="relative flex flex-col rounded-lg"
-                  >
+                  return (
                     <div
-                      className={cn(
-                        "relative aspect-square w-full overflow-hidden rounded-lg",
-                      )}
+                      key={value.id}
+                      ref={(item) => {
+                        itemRefs.current[index] = item;
+                      }}
+                      data-start={value.start_time}
+                      className="relative flex min-w-0 flex-col rounded-lg"
                     >
-                      <SearchThumbnail
-                        searchResult={value}
-                        onClick={(
-                          value: SearchResult,
-                          ctrl: boolean,
-                          detail: boolean,
-                        ) => {
-                          if (detail && selectedObjects.length == 0) {
-                            setSelectedId(value.id);
-                          } else {
-                            onSelectSearch(
-                              value,
-                              ctrl || selectedObjects.length > 0,
-                            );
-                          }
-                        }}
-                      />
-                      {(searchTerm ||
-                        searchFilter?.search_type?.includes("similarity")) && (
-                        <div className={cn("absolute right-2 top-2 z-40")}>
-                          <Tooltip>
-                            <TooltipTrigger>
-                              <Chip
-                                className={`flex select-none items-center justify-between space-x-1 bg-gray-500 bg-gradient-to-br from-gray-400 to-gray-500 text-xs text-white smart-capitalize`}
-                              >
-                                {value.search_source == "thumbnail" ? (
-                                  <LuImage className="size-3" />
-                                ) : (
-                                  <LuText className="size-3" />
-                                )}
-                              </Chip>
-                            </TooltipTrigger>
-                            <TooltipPortal>
-                              <TooltipContent>
-                                <Trans
-                                  ns="views/explore"
-                                  values={{
-                                    type: t(
-                                      "filter.searchType." +
-                                        value.search_source,
-                                      { ns: "views/search" },
-                                    ),
-                                    confidence: zScoreToConfidence(
-                                      value.search_distance,
-                                    ),
-                                  }}
-                                >
-                                  searchResult.tooltip
-                                </Trans>
-                              </TooltipContent>
-                            </TooltipPortal>
-                          </Tooltip>
-                        </div>
-                      )}
-                      <div className="absolute bottom-0 left-0 right-0 z-30 bg-gradient-to-t from-black/70 to-transparent p-2">
-                        <SearchThumbnailFooter
+                      <div className="relative aspect-video w-full overflow-hidden rounded-lg bg-muted">
+                        <SearchThumbnail
                           searchResult={value}
-                          columns={columns}
-                          findSimilar={() => {
-                            if (config?.semantic_search.enabled) {
-                              setSimilaritySearch(value);
-                            }
-                          }}
-                          refreshResults={refresh}
-                          showTrackingDetails={() =>
-                            onSelectSearch(value, false, "tracking_details")
-                          }
-                          addTrigger={() => {
-                            if (
-                              config?.semantic_search.enabled &&
-                              value.data.type == "object"
-                            ) {
-                              navigate(
-                                `/settings?page=triggers&camera=${value.camera}&event_id=${value.id}`,
+                          onClick={(
+                            value: SearchResult,
+                            ctrl: boolean,
+                            detail: boolean,
+                          ) => {
+                            if (detail && selectedObjects.length == 0) {
+                              setSelectedId(value.id);
+                            } else {
+                              onSelectSearch(
+                                value,
+                                ctrl || selectedObjects.length > 0,
                               );
                             }
                           }}
                         />
+                        {(searchTerm ||
+                          searchFilter?.search_type?.includes(
+                            "similarity",
+                          )) && (
+                          <div className={cn("absolute right-2 top-2 z-40")}>
+                            <Tooltip>
+                              <TooltipTrigger>
+                                <Chip
+                                  className={`flex select-none items-center justify-between space-x-1 bg-gray-500 bg-gradient-to-br from-gray-400 to-gray-500 text-xs text-white smart-capitalize`}
+                                >
+                                  {value.search_source == "thumbnail" ? (
+                                    <LuImage className="size-3" />
+                                  ) : (
+                                    <LuText className="size-3" />
+                                  )}
+                                </Chip>
+                              </TooltipTrigger>
+                              <TooltipPortal>
+                                <TooltipContent>
+                                  <Trans
+                                    ns="views/explore"
+                                    values={{
+                                      type: t(
+                                        "filter.searchType." +
+                                          value.search_source,
+                                        { ns: "views/search" },
+                                      ),
+                                      confidence: zScoreToConfidence(
+                                        value.search_distance,
+                                      ),
+                                    }}
+                                  >
+                                    searchResult.tooltip
+                                  </Trans>
+                                </TooltipContent>
+                              </TooltipPortal>
+                            </Tooltip>
+                          </div>
+                        )}
+                        <div className="absolute bottom-1 right-1 z-30 flex items-center">
+                          <SearchResultActions
+                            searchResult={value}
+                            findSimilar={() => {
+                              if (config?.semantic_search.enabled) {
+                                setSimilaritySearch(value);
+                              }
+                            }}
+                            refreshResults={refresh}
+                            showTrackingDetails={() =>
+                              onSelectSearch(value, false, "tracking_details")
+                            }
+                            addTrigger={() => {
+                              if (
+                                config?.semantic_search.enabled &&
+                                value.data.type == "object"
+                              ) {
+                                navigate(
+                                  `/settings?page=triggers&camera=${value.camera}&event_id=${value.id}`,
+                                );
+                              }
+                            }}
+                          />
+                        </div>
+                        <div
+                          className={`review-item-ring pointer-events-none absolute inset-0 z-30 size-full rounded-lg outline outline-[3px] -outline-offset-[2.8px] ${selected ? `shadow-selected outline-selected` : "outline-transparent duration-500"}`}
+                        />
                       </div>
+                      <ClipCaption item={value} />
                     </div>
-                    <div
-                      className={`review-item-ring pointer-events-none absolute inset-0 z-30 size-full rounded-lg outline outline-[3px] -outline-offset-[2.8px] ${selected ? `shadow-selected outline-selected` : "outline-transparent duration-500"}`}
-                    />
-                  </div>
-                );
-              })}
-          </div>
-        )}
-        {uniqueResults && uniqueResults.length > 0 && (
-          <>
-            <div ref={observerTarget} className="h-10 w-full" />
-            <div className="flex h-12 w-full justify-center">
-              {hasMore && isLoading && <ActivityIndicator />}
+                  );
+                })}
             </div>
-          </>
-        )}
-      </div>
-      {searchFilter &&
-        Object.keys(searchFilter).length === 0 &&
-        !searchTerm &&
-        defaultView == "summary" && (
-          <div className="scrollbar-container flex size-full flex-col overflow-y-auto">
-            <ExploreView
-              setSearchDetail={(item) => setSelectedId(item?.id)}
-              setSimilaritySearch={setSimilaritySearch}
-              onSelectSearch={onSelectSearch}
-            />
-          </div>
-        )}
+          )}
+          {uniqueResults && uniqueResults.length > 0 && (
+            <>
+              <div ref={observerTarget} className="h-10 w-full" />
+              <div className="flex h-12 w-full justify-center">
+                {hasMore && isLoading && <ActivityIndicator />}
+              </div>
+            </>
+          )}
+        </div>
+      ) : (
+        <div className="scrollbar-container min-h-0 flex-1 overflow-y-auto">
+          <ExploreView
+            setSearchDetail={(item) => setSelectedId(item?.id)}
+            setSimilaritySearch={setSimilaritySearch}
+            onSelectSearch={onSelectSearch}
+          />
+        </div>
+      )}
     </div>
   );
 }
