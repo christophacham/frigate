@@ -862,9 +862,6 @@ def get_optimized_runner(
     model_path: str, device: str | None, model_type: str, **kwargs
 ) -> BaseModelRunner:
     """Get an optimized runner for the hardware."""
-    from frigate.util.cuda import ensure_cuda_dlls
-
-    ensure_cuda_dlls()
     device = device or "AUTO"
 
     if device != "CPU" and is_rknn_compatible(model_path):

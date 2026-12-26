@@ -126,7 +126,7 @@ class LogPipe(threading.Thread):
         self.level = level
         self.deque: deque[str] = deque(maxlen=100)
         self.fdRead, self.fdWrite = os.pipe()
-        self.pipeReader = os.fdopen(self.fdRead, errors="replace")
+        self.pipeReader = os.fdopen(self.fdRead, encoding="utf-8", errors="replace")
         self.start()
 
     def cleanup_log(self, log: str) -> str:

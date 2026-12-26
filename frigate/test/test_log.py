@@ -1,7 +1,9 @@
 import os
+import subprocess
+import sys
 import unittest
 
-from frigate.log import LogPipe, suppress_os_output
+from frigate.log import LogPipe
 
 
 class TestLogPipe(unittest.TestCase):
@@ -21,16 +23,29 @@ class TestLogPipe(unittest.TestCase):
 
 class TestSuppressOsOutput(unittest.TestCase):
     def test_discards_large_writes_without_deadlocking(self):
-        # Exceeds the 64 KiB POSIX pipe buffer that previously deadlocked os.pipe()
-        payload = b"x" * (128 * 1024)
-
-        @suppress_os_output
-        def noisy() -> str:
-            os.write(1, payload)
-            os.write(2, payload)
-            return "ok"
-
-        self.assertEqual(noisy(), "ok")
+        # Run in a child process with a bounded timeout so a pipe-buffer
+        # deadlock regression fails fast instead of hanging the test runner.
+        code = (
+            "import os\n"
+            "from frigate.log import suppress_os_output\n"
+            "payload = b'x' * (128 * 1024)\n"
+            "@suppress_os_output\n"
+            "def noisy():\n"
+            "    os.write(1, payload)\n"
+            "    os.write(2, payload)\n"
+            "    return 'ok'\n"
+            "print(noisy())\n"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", code],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout, "ok\n")
+        self.assertEqual(proc.stderr, "")
 
 
 if __name__ == "__main__":

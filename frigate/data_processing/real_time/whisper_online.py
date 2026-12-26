@@ -116,6 +116,11 @@ class FasterWhisperASR(ASRBase):
     sep = ""
 
     def load_model(self, modelsize=None, cache_dir=None, model_dir=None, device="cpu"):
+        if device == "cuda":
+            from frigate.util.cuda import ensure_cuda_dlls
+
+            ensure_cuda_dlls()
+
         from faster_whisper import WhisperModel
 
         logging.getLogger("faster_whisper").setLevel(logging.WARNING)

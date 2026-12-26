@@ -4,8 +4,6 @@ import os
 
 from frigate.const import CACHE_DIR
 
-_ZMQ_PORT_BASE = int(os.environ.get("FRIGATE_ZMQ_PORT_BASE", "55500"))
-
 _WINDOWS_PORT_OFFSETS = {
     "config": 0,
     "embeddings": 1,
@@ -24,7 +22,8 @@ def zmq_endpoint(name: str) -> str:
     where libzmq IPC sockets are unsupported.
     """
     if os.name == "nt":
+        port_base = int(os.environ.get("FRIGATE_ZMQ_PORT_BASE", "55500"))
         offset = _WINDOWS_PORT_OFFSETS[name]
-        return f"tcp://127.0.0.1:{_ZMQ_PORT_BASE + offset}"
+        return f"tcp://127.0.0.1:{port_base + offset}"
 
     return f"ipc://{os.path.join(CACHE_DIR, name)}"
