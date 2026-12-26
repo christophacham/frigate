@@ -28,6 +28,10 @@ class _IdleFrame(NamedTuple):
 
 
 class ImprovedMotionDetector(MotionDetector):
+    avg_frame: np.ndarray
+    calibrating: bool
+    _idle: _IdleFrame | None
+
     def __init__(
         self,
         frame_shape: tuple[int, ...],
@@ -337,7 +341,7 @@ class ImprovedMotionDetector(MotionDetector):
         # Reset motion detection state when mask changes
         # so motion detection can quickly recalibrate with the new mask
         self.avg_frame = np.zeros(self.motion_frame_size, np.float32)
-        self._idle: _IdleFrame | None = None
+        self._idle = None
         self.calibrating = True
         self.motion_frame_count = 0
 
