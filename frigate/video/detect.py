@@ -221,6 +221,7 @@ def process_frames(
 
     fps_tracker = EventsPerSecond()
     fps_tracker.start()
+    process_fps = detection_fps = None
     dropped_eps = EventsPerSecond()
     dropped_eps.start()
     dropped_fps = 0.0
@@ -456,7 +457,8 @@ def process_frames(
                     )
                 )
 
-            consolidated_detections = reduce_detections(frame_shape, detections)
+            if detections:
+                consolidated_detections = reduce_detections(frame_shape, detections)
 
             # if detection was run on this frame, consolidate
             if len(regions) > 0:
@@ -586,8 +588,16 @@ def process_frames(
             continue
 
         fps_tracker.update()
-        camera_metrics.process_fps.value = fps_tracker.eps()
-        camera_metrics.detection_fps.value = object_detector.fps.eps()
+        # Keep expiring old detections, but avoid manager round trips at steady FPS.
+        current_process_fps = fps_tracker.eps()
+        if current_process_fps != process_fps:
+            process_fps = current_process_fps
+            camera_metrics.process_fps.value = process_fps
+
+        current_detection_fps = object_detector.fps.eps()
+        if current_detection_fps != detection_fps:
+            detection_fps = current_detection_fps
+            camera_metrics.detection_fps.value = detection_fps
 
     motion_detector.stop()
     requestor.stop()

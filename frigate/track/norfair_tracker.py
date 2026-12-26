@@ -547,6 +547,20 @@ class NorfairTracker(ObjectTracker):
         frame_time: float,
         detections: list[tuple[Any, Any, Any, Any, Any, Any]],
     ) -> None:
+        # Norfair can still be initializing or aging out a track that Frigate
+        # doesn't see. PTZ also needs consecutive frames for camera motion.
+        if (
+            not detections
+            and not self.camera_config.onvif.autotracking.enabled
+            and not self.tracked_objects
+            and not self.untracked_object_boxes
+            and not self.default_tracker[self._default_mode()].tracked_objects
+            and not any(
+                self.get_tracker(label).tracked_objects for label in self.trackers
+            )
+        ):
+            return
+
         # Group detections by object type
         detections_by_type: dict[str, list[Detection]] = {}
         yuv_frame: np.ndarray | None = None
