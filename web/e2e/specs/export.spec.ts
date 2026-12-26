@@ -59,6 +59,7 @@ test.describe("Export Page - Delete race @high", () => {
     });
 
     await frigateApp.goto("/export");
+    await frigateApp.page.getByRole("tab", { name: "Exports" }).click();
     await expect(frigateApp.page.getByText("Race - Test Export")).toBeVisible({
       timeout: 5_000,
     });
@@ -112,10 +113,25 @@ test.describe("Export Page - Delete race @high", () => {
 });
 
 test.describe("Export Page - Overview @high", () => {
+  test("the queued export link opens exported footage instead of bookmarks", async ({
+    frigateApp,
+  }) => {
+    await frigateApp.goto("/export?section=exports");
+    await expect(
+      frigateApp.page.getByRole("tab", { name: "Exports" }),
+    ).toHaveAttribute("aria-selected", "true");
+    await expect(
+      frigateApp.page.getByText("Front Door - Person Alert"),
+    ).toBeVisible();
+    await frigateApp.page.getByRole("tab", { name: "Clips" }).click();
+    await expect(frigateApp.page.getByText("No saved clips yet")).toBeVisible();
+  });
+
   test("renders uncategorized exports and case cards from mock data", async ({
     frigateApp,
   }) => {
     await frigateApp.goto("/export");
+    await frigateApp.page.getByRole("tab", { name: "Exports" }).click();
 
     await expect(
       frigateApp.page.getByText("Front Door - Person Alert"),
@@ -123,6 +139,7 @@ test.describe("Export Page - Overview @high", () => {
     await expect(
       frigateApp.page.getByText("Garage - In Progress"),
     ).toBeVisible();
+    await frigateApp.page.getByRole("tab", { name: "Cases" }).click();
     await expect(
       frigateApp.page.getByText("Package Theft Investigation"),
     ).toBeVisible();
@@ -130,6 +147,7 @@ test.describe("Export Page - Overview @high", () => {
 
   test("search filters uncategorized exports", async ({ frigateApp }) => {
     await frigateApp.goto("/export");
+    await frigateApp.page.getByRole("tab", { name: "Exports" }).click();
 
     const searchInput = frigateApp.page.getByPlaceholder(/search/i).first();
     await searchInput.fill("Front Door");
@@ -149,6 +167,7 @@ test.describe("Export Page - Overview @high", () => {
     frigateApp,
   }) => {
     await frigateApp.goto("/export");
+    await frigateApp.page.getByRole("tab", { name: "Exports" }).click();
 
     await frigateApp.page.getByRole("button", { name: "New Case" }).click();
 
@@ -162,6 +181,7 @@ test.describe("Export Page - Overview @high", () => {
 test.describe("Export Page - Case Card Menu @high", () => {
   async function openCaseMenu(frigateApp: FrigateApp) {
     await frigateApp.goto("/export");
+    await frigateApp.page.getByRole("tab", { name: "Cases" }).click();
     await frigateApp.page
       .getByRole("button", { name: "Case options" })
       .first()
@@ -420,6 +440,7 @@ test.describe("Export Page - Case Card Menu @high", () => {
     );
 
     await frigateApp.goto("/export?cameras=front_door");
+    await frigateApp.page.getByRole("tab", { name: "Cases" }).click();
     await frigateApp.page
       .getByRole("button", { name: "Case options" })
       .first()
@@ -450,6 +471,7 @@ test.describe("Export Page - Case Detail @high", () => {
     frigateApp,
   }) => {
     await frigateApp.goto("/export");
+    await frigateApp.page.getByRole("tab", { name: "Cases" }).click();
 
     await frigateApp.page
       .getByText("Package Theft Investigation")
@@ -477,6 +499,7 @@ test.describe("Export Page - Case Detail @high", () => {
 
   test("edit case opens a prefilled dialog", async ({ frigateApp }) => {
     await frigateApp.goto("/export");
+    await frigateApp.page.getByRole("tab", { name: "Cases" }).click();
 
     await frigateApp.page
       .getByText("Package Theft Investigation")
@@ -500,6 +523,7 @@ test.describe("Export Page - Case Detail @high", () => {
     frigateApp,
   }) => {
     await frigateApp.goto("/export");
+    await frigateApp.page.getByRole("tab", { name: "Cases" }).click();
 
     await frigateApp.page
       .getByText("Package Theft Investigation")
@@ -521,6 +545,7 @@ test.describe("Export Page - Case Detail @high", () => {
 
   test("delete case opens a confirmation dialog", async ({ frigateApp }) => {
     await frigateApp.goto("/export");
+    await frigateApp.page.getByRole("tab", { name: "Cases" }).click();
 
     await frigateApp.page
       .getByText("Package Theft Investigation")
@@ -613,6 +638,7 @@ test.describe("Export Page - Case Detail @high", () => {
     });
 
     await frigateApp.goto("/export");
+    await frigateApp.page.getByRole("tab", { name: "Cases" }).click();
 
     await frigateApp.page
       .getByText("Package Theft Investigation")
@@ -654,6 +680,7 @@ test.describe("Export Page - Case Detail @high", () => {
         name: "Package Theft Investigation",
       }),
     ).toBeHidden();
+    await frigateApp.page.getByRole("tab", { name: "Exports" }).click();
     await expect(
       frigateApp.page.getByText("Backyard - Car Detection"),
     ).toBeHidden();
@@ -681,6 +708,7 @@ test.describe("Export Page - Empty State @high", () => {
     );
 
     await frigateApp.goto("/export");
+    await frigateApp.page.getByRole("tab", { name: "Exports" }).click();
 
     await expect(frigateApp.page.getByText("No exports found")).toBeVisible();
   });
@@ -691,6 +719,7 @@ test.describe("Export Page - Mobile @high @mobile", () => {
     test.skip(!frigateApp.isMobile, "Mobile-only assertion");
 
     await frigateApp.goto("/export");
+    await frigateApp.page.getByRole("tab", { name: "Exports" }).click();
 
     await frigateApp.page
       .getByText("Front Door - Person Alert")
@@ -812,10 +841,10 @@ test.describe("Multi-Review Export @high", () => {
     const reviewItems = frigateApp.page.locator(".review-item");
     await reviewItems.first().waitFor({ state: "visible", timeout: 10_000 });
 
-    // Meta-click the first two items to enter multi-select mode.
-    // PreviewThumbnailPlayer reads e.metaKey to decide multi-select.
-    await reviewItems.nth(0).click({ modifiers: ["Meta"] });
-    await reviewItems.nth(1).click();
+    // The two segments are in separate time groups. Selection spans groups.
+    await reviewItems.first().click({ modifiers: ["Meta"] });
+    await frigateApp.page.getByRole("button", { name: "Next group" }).click();
+    await reviewItems.first().click();
   }
 
   test("selecting two reviews reveals the export button", async ({
@@ -962,7 +991,7 @@ test.describe("Multi-Review Export @high", () => {
 
     // Creating a case must not pull the user off the review they were
     // working through — the case is offered as a link on the toast instead.
-    const viewCase = frigateApp.page.getByRole("link", { name: /view/i });
+    const viewCase = frigateApp.page.getByRole("link", { name: /^view$/i });
     await expect(viewCase).toBeVisible({ timeout: 5_000 });
     await expect(viewCase).toHaveAttribute(
       "href",
@@ -1129,7 +1158,7 @@ test.describe("Multi-Review Export @high", () => {
 
     // Attaching to a case leaves the user on the review page; the case is
     // reachable from the toast action.
-    const viewCase = frigateApp.page.getByRole("link", { name: /view/i });
+    const viewCase = frigateApp.page.getByRole("link", { name: /^view$/i });
     await expect(viewCase).toBeVisible({ timeout: 5_000 });
     await expect(viewCase).toHaveAttribute(
       "href",
@@ -1398,6 +1427,7 @@ test.describe("Export Page - Active Job Progress @medium", () => {
     );
 
     await frigateApp.goto("/export");
+    await frigateApp.page.getByRole("tab", { name: "Exports" }).click();
 
     await expect(frigateApp.page.getByText("Encoding Sample")).toBeVisible();
     // Step label and percent are rendered together as text near the
@@ -1430,6 +1460,7 @@ test.describe("Export Page - Active Job Progress @medium", () => {
     );
 
     await frigateApp.goto("/export");
+    await frigateApp.page.getByRole("tab", { name: "Exports" }).click();
 
     await expect(frigateApp.page.getByText("Queued Sample")).toBeVisible();
     await expect(
@@ -1490,6 +1521,7 @@ test.describe("Export Page - Active Job Progress @medium", () => {
     });
 
     await frigateApp.goto("/export");
+    await frigateApp.page.getByRole("tab", { name: "Exports" }).click();
 
     // The progress label must be present — proving the rich card won.
     await expect(frigateApp.page.getByText(/Encoding\s*·\s*67%/)).toBeVisible();
@@ -1527,6 +1559,7 @@ test.describe("Export Page - Active Job Progress @medium", () => {
     );
 
     await frigateApp.goto("/export");
+    await frigateApp.page.getByRole("tab", { name: "Exports" }).click();
 
     await expect(frigateApp.page.getByText("Copy Sample")).toBeVisible();
     await expect(frigateApp.page.getByText(/Copying\s*·\s*80%/)).toBeVisible();
@@ -1557,6 +1590,7 @@ test.describe("Export Page - Active Job Progress @medium", () => {
     );
 
     await frigateApp.goto("/export");
+    await frigateApp.page.getByRole("tab", { name: "Exports" }).click();
 
     await expect(frigateApp.page.getByText("Retry Sample")).toBeVisible();
     await expect(

@@ -78,7 +78,11 @@ export function CaseCard({
       {firstExport && (
         <img
           className="absolute inset-0 size-full object-cover"
+          key={firstExport.thumb_path}
           src={`${baseUrl}${firstExport.thumb_path.replace("/media/frigate/", "")}`}
+          onError={(event) => {
+            event.currentTarget.hidden = true;
+          }}
           alt=""
         />
       )}
@@ -382,8 +386,14 @@ export function ExportCard({
             {exportedRecording.thumb_path.length > 0 ? (
               <img
                 className="absolute inset-0 aspect-video size-full rounded-lg object-cover md:rounded-2xl"
+                key={exportedRecording.thumb_path}
                 src={`${baseUrl}${exportedRecording.thumb_path.replace("/media/frigate/", "")}`}
+                alt=""
                 onLoad={() => setLoading(false)}
+                onError={(event) => {
+                  event.currentTarget.hidden = true;
+                  setLoading(false);
+                }}
               />
             ) : (
               <div className="absolute inset-0 rounded-lg bg-secondary md:rounded-2xl" />

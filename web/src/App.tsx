@@ -1,12 +1,12 @@
 import Providers from "@/context/providers";
 import { BrowserRouter, Routes, Route } from "react-router-dom";
 import Wrapper from "@/components/Wrapper";
-import Sidebar from "@/components/navigation/Sidebar";
+import NavigationBar from "@/components/navigation/NavigationBar";
 import CommandMenu from "@/components/menu/CommandMenu";
 
 import { isDesktop, isIOS, isMobile } from "react-device-detect";
 import Statusbar from "./components/Statusbar";
-import Bottombar from "./components/navigation/Bottombar";
+
 import { lazy, useContext, useEffect, useState } from "react";
 import { Redirect } from "./components/navigation/Redirect";
 import { cn } from "./lib/utils";
@@ -114,27 +114,25 @@ function DefaultAppView() {
   }
 
   return (
-    <div className="size-full overflow-hidden">
-      <ChromeErrorBoundary>{isDesktop && <Sidebar />}</ChromeErrorBoundary>
-      <ChromeErrorBoundary>{isDesktop && <Statusbar />}</ChromeErrorBoundary>
+    <div
+      className={cn(
+        "flex size-full flex-col overflow-hidden",
+        isMobile &&
+          isPWA &&
+          "pb-[env(safe-area-inset-bottom)] pt-[env(safe-area-inset-top)] landscape:pl-[env(safe-area-inset-left)] landscape:pr-[env(safe-area-inset-right)]",
+      )}
+    >
+      <ChromeErrorBoundary>
+        <NavigationBar />
+      </ChromeErrorBoundary>
       <ChromeErrorBoundary>{isDesktop && <CommandMenu />}</ChromeErrorBoundary>
-      <ChromeErrorBoundary>{isMobile && <Bottombar />}</ChromeErrorBoundary>
+
       {isIOS && isPWA && (
         // iOS 26+ blurs the top of a Home Screen web app unless an opaque,
         // fixed, full-width box sits under the status bar
         <div className="pointer-events-none fixed inset-x-0 top-0 z-50 h-2 bg-background landscape:hidden" />
       )}
-      <div
-        id="pageRoot"
-        className={cn(
-          "absolute right-0 top-0 overflow-hidden",
-          isMobile
-            ? isPWA
-              ? "bottom-[calc(3rem+env(safe-area-inset-bottom))] left-0 pt-[env(safe-area-inset-top)] md:bottom-[calc(4rem+env(safe-area-inset-bottom))] landscape:pl-[env(safe-area-inset-left)] landscape:pr-[env(safe-area-inset-right)]"
-              : "bottom-12 left-0 md:bottom-16"
-            : "bottom-8 left-[52px]",
-        )}
-      >
+      <div id="pageRoot" className="relative min-h-0 flex-1 overflow-hidden">
         <LazyPage
           fallback={
             <ActivityIndicator className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2" />
@@ -163,6 +161,11 @@ function DefaultAppView() {
           </Routes>
         </LazyPage>
       </div>
+      {isDesktop && (
+        <ChromeErrorBoundary>
+          <Statusbar />
+        </ChromeErrorBoundary>
+      )}
     </div>
   );
 }

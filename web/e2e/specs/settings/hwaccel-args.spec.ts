@@ -73,7 +73,7 @@ const manualInput = (app: FrigateApp, field = "root_hwaccel_args") =>
 const save = (app: FrigateApp) =>
   app.page.getByRole("button", { name: "Save", exact: true });
 
-test.describe("hwaccel args widget @medium", () => {
+test.describe("hwaccel args widget @medium @mobile", () => {
   test("global resolved preset shows Preset, Auto saves the literal auto", async ({
     frigateApp,
   }) => {

@@ -116,6 +116,10 @@ import {
   grabVideoSnapshot,
   SnapshotResult,
 } from "@/utils/snapshotUtil";
+import CameraStrip from "./CameraStrip";
+import RecentActivity from "./RecentActivity";
+import { useCameraFriendlyName } from "@/hooks/use-camera-friendly-name";
+import { LuGrid2X2, LuPentagon, LuSearch } from "react-icons/lu";
 import ActivityIndicator from "@/components/indicators/activity-indicator";
 import { Stage, Layer, Rect } from "react-konva";
 import type { KonvaEventObject } from "konva/lib/Node";
@@ -124,6 +128,7 @@ import type { KonvaEventObject } from "konva/lib/Node";
 const DRAG_MIN_PX = 15;
 
 type LiveCameraViewProps = {
+  cameras: CameraConfig[];
   config?: FrigateConfig;
   camera: CameraConfig;
   supportsFullscreen: boolean;
@@ -131,6 +136,7 @@ type LiveCameraViewProps = {
   toggleFullscreen: () => void;
 };
 export default function LiveCameraView({
+  cameras,
   config,
   camera,
   supportsFullscreen,
@@ -141,6 +147,12 @@ export default function LiveCameraView({
   const navigate = useNavigate();
   const { isPortrait } = useMobileOrientation();
   const mainRef = useRef<HTMLDivElement | null>(null);
+  const cameraLabel = useCameraFriendlyName(camera);
+  const canEdit = useIsAdmin();
+  const back = useCallback(() => {
+    if (window.history.state?.idx > 0) navigate(-1);
+    else navigate("/", { replace: true });
+  }, [navigate]);
   const containerRef = useRef<HTMLDivElement>(null);
   const [{ width: windowWidth, height: windowHeight }] =
     useResizeObserver(window);
@@ -539,7 +551,7 @@ export default function LiveCameraView({
         break;
       case "Escape":
         if (!fullscreen) {
-          navigate(-1);
+          back();
           return true;
         }
         break;
@@ -554,13 +566,12 @@ export default function LiveCameraView({
     return windowWidth / windowHeight;
   }, [windowWidth, windowHeight]);
 
-  const containerAspectRatio = useMemo(() => {
-    if (!containerRef.current) {
-      return windowAspectRatio;
-    }
-
-    return containerRef.current.clientWidth / containerRef.current.clientHeight;
-  }, [windowAspectRatio, containerRef]);
+  const [bounds] = useResizeObserver(containerRef);
+  const containerAspectRatio = bounds.height
+    ? bounds.width / bounds.height
+    : windowAspectRatio;
+  const focused = !fullscreen && !debug && (!isMobile || isPortrait);
+  const showAngles = focused && cameras.length > 1;
 
   const cameraAspectRatio = useMemo(() => {
     if (fullResolution.width && fullResolution.height) {
@@ -673,14 +684,33 @@ export default function LiveCameraView({
         className={
           fullscreen
             ? `fixed inset-0 z-30 bg-black`
-            : `flex size-full flex-col p-2 ${isMobile ? "landscape:flex-row landscape:gap-1" : ""}`
+            : cn(
+                "flex size-full flex-col p-2",
+                focused
+                  ? "scrollbar-container gap-2 overflow-y-auto md:px-4"
+                  : isMobile && "landscape:flex-row landscape:gap-1",
+              )
         }
       >
+        {focused && (
+          <div className="flex shrink-0 items-center gap-2 lg:hidden">
+            <h1 className="min-w-0 truncate text-lg font-semibold smart-capitalize">
+              {cameraLabel}
+            </h1>
+            <Link
+              to="/"
+              className="ml-auto rounded-md bg-secondary p-2"
+              aria-label={t("activity.grid")}
+            >
+              <LuGrid2X2 className="size-4" />
+            </Link>
+          </div>
+        )}
         <div
           className={
             fullscreen
               ? `absolute right-32 top-1 z-40 ${isMobile ? "landscape:bottom-1 landscape:left-2 landscape:right-auto landscape:top-auto" : ""}`
-              : `flex h-12 w-full flex-row items-center justify-between ${isMobile ? "landscape:h-full landscape:w-12 landscape:flex-col" : ""}`
+              : `no-scrollbar flex h-11 w-full shrink-0 flex-row items-center justify-between gap-2 overflow-x-auto ${isMobile ? "landscape:h-full landscape:w-12 landscape:flex-col" : ""}`
           }
         >
           {!fullscreen ? (
@@ -691,7 +721,7 @@ export default function LiveCameraView({
                 className={`flex items-center gap-2.5 rounded-lg`}
                 aria-label={t("label.back", { ns: "common" })}
                 size="sm"
-                onClick={() => navigate(-1)}
+                onClick={back}
               >
                 <IoMdArrowRoundBack className="size-5 text-secondary-foreground" />
                 {isDesktop && (
@@ -700,6 +730,11 @@ export default function LiveCameraView({
                   </div>
                 )}
               </Button>
+              {focused && (
+                <h1 className="hidden max-w-[18vw] truncate text-xl font-semibold smart-capitalize lg:block">
+                  {cameraLabel}
+                </h1>
+              )}
               <Button
                 className="flex items-center gap-2.5 rounded-lg"
                 aria-label={t("history.label")}
@@ -724,6 +759,37 @@ export default function LiveCameraView({
                   </div>
                 )}
               </Button>
+              {focused && (
+                <>
+                  <Button asChild size="sm" className="size-9 p-0">
+                    <Link
+                      aria-label={t("menu.explore", { ns: "common" })}
+                      title={t("menu.explore", { ns: "common" })}
+                      to={"/explore?cameras=" + encodeURIComponent(camera.name)}
+                      state={{ canGoBack: true }}
+                    >
+                      <LuSearch className="size-4" />
+                    </Link>
+                  </Button>
+                  {canEdit && (
+                    <Button asChild size="sm" className="gap-1.5">
+                      <Link
+                        to={
+                          "/settings?page=masksAndZones&camera=" +
+                          encodeURIComponent(camera.name)
+                        }
+                        aria-label={t("activity.zones")}
+                        title={t("activity.zones")}
+                      >
+                        <LuPentagon className="size-4" />
+                        <span className="hidden xl:inline">
+                          {t("activity.zones")}
+                        </span>
+                      </Link>
+                    </Button>
+                  )}
+                </>
+              )}
             </div>
           ) : (
             <div />
@@ -736,7 +802,7 @@ export default function LiveCameraView({
                 className="bg-gray-500 bg-gradient-to-br from-gray-400 to-gray-500 text-primary"
                 aria-label={t("label.back", { ns: "common" })}
                 size="sm"
-                onClick={() => navigate(-1)}
+                onClick={back}
               >
                 <IoMdArrowRoundBack className="size-5 text-secondary-foreground" />
                 {isDesktop && (
@@ -856,106 +922,127 @@ export default function LiveCameraView({
           </div>
         </div>
         {!debug ? (
-          <div id="player-container" className="size-full" ref={containerRef}>
-            <TransformComponent
-              wrapperStyle={{
-                width: "100%",
-                height: "100%",
-              }}
-              contentStyle={{
-                position: "relative",
-                width: "100%",
-                height: "100%",
-                padding: "8px",
-              }}
+          <div
+            className={cn(
+              "relative min-w-0",
+              focused ? "grid shrink-0 gap-2" : "size-full",
+              showAngles &&
+                "lg:mx-auto lg:w-full lg:max-w-[max(56rem,calc((100dvh_-_19rem)*8/3))] lg:grid-cols-[2fr_1fr]",
+            )}
+          >
+            <div
+              id="player-container"
+              className={cn(
+                "relative min-w-0",
+                focused
+                  ? "aspect-video max-h-[70dvh] w-full self-start rounded-lg bg-black"
+                  : "size-full",
+              )}
+              ref={containerRef}
             >
-              <div
-                className={cn(
-                  "flex flex-col items-center justify-center",
-                  growClassName,
-                )}
-                ref={clickOverlayRef}
-                style={
-                  {
-                    aspectRatio: constrainedAspectRatio,
-                    "--camera-aspect": cameraAspectRatio,
-                  } as React.CSSProperties
-                }
+              <TransformComponent
+                wrapperStyle={{
+                  width: "100%",
+                  height: "100%",
+                }}
+                contentStyle={{
+                  position: "relative",
+                  width: "100%",
+                  height: "100%",
+                  padding: "8px",
+                }}
               >
-                {clickOverlay && overlaySize.width > 0 && (
-                  <div
-                    className="absolute z-40 cursor-crosshair"
-                    style={{
-                      width: overlaySize.width,
-                      height: overlaySize.height,
-                    }}
-                  >
-                    <Stage
-                      width={overlaySize.width}
-                      height={overlaySize.height}
-                      onMouseDown={onPtzStageDown}
-                      onMouseMove={onPtzStageMove}
-                      onMouseUp={onPtzStageUp}
-                      onTouchStart={onPtzStageDown}
-                      onTouchMove={onPtzStageMove}
-                      onTouchEnd={onPtzStageUp}
+                <div
+                  className={cn(
+                    "flex flex-col items-center justify-center",
+                    growClassName,
+                  )}
+                  ref={clickOverlayRef}
+                  style={
+                    {
+                      aspectRatio: constrainedAspectRatio,
+                      "--camera-aspect": cameraAspectRatio,
+                    } as React.CSSProperties
+                  }
+                >
+                  {clickOverlay && overlaySize.width > 0 && (
+                    <div
+                      className="absolute z-40 cursor-crosshair"
+                      style={{
+                        width: overlaySize.width,
+                        height: overlaySize.height,
+                      }}
                     >
-                      <Layer>
-                        {ptzRect && (
-                          <Rect
-                            x={ptzRect.x}
-                            y={ptzRect.y}
-                            width={ptzRect.width}
-                            height={ptzRect.height}
-                            stroke="white"
-                            strokeWidth={2}
-                            dash={[6, 4]}
-                            opacity={0.8}
-                          />
-                        )}
-                      </Layer>
-                    </Stage>
+                      <Stage
+                        width={overlaySize.width}
+                        height={overlaySize.height}
+                        onMouseDown={onPtzStageDown}
+                        onMouseMove={onPtzStageMove}
+                        onMouseUp={onPtzStageUp}
+                        onTouchStart={onPtzStageDown}
+                        onTouchMove={onPtzStageMove}
+                        onTouchEnd={onPtzStageUp}
+                      >
+                        <Layer>
+                          {ptzRect && (
+                            <Rect
+                              x={ptzRect.x}
+                              y={ptzRect.y}
+                              width={ptzRect.width}
+                              height={ptzRect.height}
+                              stroke="white"
+                              strokeWidth={2}
+                              dash={[6, 4]}
+                              opacity={0.8}
+                            />
+                          )}
+                        </Layer>
+                      </Stage>
+                    </div>
+                  )}
+                  <LivePlayer
+                    key={camera.name}
+                    className={cn(
+                      "aspect-[var(--camera-aspect)]",
+                      fullscreen && "rounded-none",
+                    )}
+                    windowVisible
+                    showStillWithoutActivity={false}
+                    alwaysShowCameraName={false}
+                    cameraConfig={camera}
+                    playAudio={audio}
+                    playInBackground={playInBackground ?? false}
+                    showStats={showStats}
+                    micEnabled={mic}
+                    iOSCompatFullScreen={isIOS}
+                    preferredLiveMode={preferredLiveMode}
+                    autoLive={preferencesLoaded}
+                    useWebGL={true}
+                    streamName={streamName ?? ""}
+                    pip={pip}
+                    containerRef={containerRef}
+                    setFullResolution={setFullResolution}
+                    onError={handleError}
+                    onHealthSample={autoSelected ? onHealthSample : undefined}
+                    streamAuto={autoSelected}
+                    onMicrophoneError={handleMicrophoneError}
+                  />
+                </div>
+              </TransformComponent>
+              {camera?.audio?.enabled_in_config &&
+                audioTranscriptionState == "ON" &&
+                transcription != null && (
+                  <div
+                    ref={transcriptionRef}
+                    className="scrollbar-container absolute bottom-4 left-1/2 max-h-[15vh] w-[75%] -translate-x-1/2 overflow-y-auto rounded-lg bg-black/70 p-2 text-white md:w-[50%]"
+                  >
+                    {transcription}
                   </div>
                 )}
-                <LivePlayer
-                  key={camera.name}
-                  className={cn(
-                    "aspect-[var(--camera-aspect)]",
-                    fullscreen && "rounded-none",
-                  )}
-                  windowVisible
-                  showStillWithoutActivity={false}
-                  alwaysShowCameraName={false}
-                  cameraConfig={camera}
-                  playAudio={audio}
-                  playInBackground={playInBackground ?? false}
-                  showStats={showStats}
-                  micEnabled={mic}
-                  iOSCompatFullScreen={isIOS}
-                  preferredLiveMode={preferredLiveMode}
-                  autoLive={preferencesLoaded}
-                  useWebGL={true}
-                  streamName={streamName ?? ""}
-                  pip={pip}
-                  containerRef={containerRef}
-                  setFullResolution={setFullResolution}
-                  onError={handleError}
-                  onHealthSample={autoSelected ? onHealthSample : undefined}
-                  streamAuto={autoSelected}
-                  onMicrophoneError={handleMicrophoneError}
-                />
-              </div>
-            </TransformComponent>
-            {camera?.audio?.enabled_in_config &&
-              audioTranscriptionState == "ON" &&
-              transcription != null && (
-                <div
-                  ref={transcriptionRef}
-                  className="scrollbar-container absolute bottom-4 left-1/2 max-h-[15vh] w-[75%] -translate-x-1/2 overflow-y-auto rounded-lg bg-black/70 p-2 text-white md:w-[50%]"
-                >
-                  {transcription}
-                </div>
-              )}
+            </div>
+            {showAngles && (
+              <CameraStrip cameras={cameras} selected={camera.name} />
+            )}
           </div>
         ) : (
           <TransformComponent
@@ -972,6 +1059,7 @@ export default function LiveCameraView({
             <ObjectSettingsView selectedCamera={camera.name} />
           </TransformComponent>
         )}
+        {focused && <RecentActivity cameras={[camera.name]} />}
       </div>
       {camera.onvif.host != "" && (
         <div className="flex flex-col items-center justify-center">
@@ -1054,6 +1142,8 @@ function FrigateCameraFeatures({
 }: FrigateCameraFeaturesProps) {
   const { t } = useTranslation(["views/live", "components/dialog"]);
   const { getLocaleDocUrl } = useDocDomain();
+  const cameraTitle = useCameraFriendlyName(camera);
+  const settingsLabel = t("cameraSettings.title", { camera: cameraTitle });
 
   const { payload: detectState, send: sendDetect } = useDetectState(
     camera.name,
@@ -1360,7 +1450,7 @@ function FrigateCameraFeatures({
         />
         {!fullscreen && (
           <DropdownMenu>
-            <DropdownMenuTrigger>
+            <DropdownMenuTrigger aria-label={settingsLabel}>
               <div
                 className={cn(
                   "flex flex-col items-center justify-center rounded-lg bg-secondary p-2 text-secondary-foreground md:p-0",
@@ -1696,13 +1786,13 @@ function FrigateCameraFeatures({
 
   return (
     <Drawer>
-      <DrawerTrigger>
+      <DrawerTrigger aria-label={settingsLabel}>
         <CameraFeatureToggle
           className="p-2 landscape:size-9"
           variant="primary"
           Icon={FaCog}
           isActive={false}
-          title={t("cameraSettings.title", { camera })}
+          title={settingsLabel}
         />
       </DrawerTrigger>
       <DrawerContent className="max-h-[75dvh] overflow-hidden rounded-2xl">

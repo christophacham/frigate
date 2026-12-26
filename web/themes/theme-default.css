@@ -182,4 +182,38 @@
     --ring: hsla(0, 0%, 25%, 0%);
     --ring: 0 0% 25% 0%;
   }
+
+  .theme-default.light {
+    --selected: 170 78% 24%;
+    --ring: 170 78% 24%;
+  }
+
+  .theme-default.dark {
+    --background: 214 32% 10%;
+    --background-alt: 213 33% 12%;
+    --foreground: 210 38% 97%;
+    --card: 214 27% 15%;
+    --card-foreground: var(--foreground);
+    --popover: 214 27% 15%;
+    --popover-foreground: var(--foreground);
+    --primary: var(--foreground);
+    --primary-variant: 213 24% 74%;
+    --primary-foreground: var(--background);
+    --secondary: 214 27% 16%;
+    --secondary-foreground: 211 28% 79%;
+    --secondary-highlight: 214 22% 24%;
+    --muted: 214 26% 18%;
+    --muted-foreground: 213 22% 73%;
+    --accent: 214 24% 22%;
+    --accent-foreground: var(--foreground);
+    --border: 213 23% 22%;
+    --input: 213 23% 25%;
+    --ring: 165 61% 75%;
+    --selected: 165 61% 75%;
+    --selected-foreground: 174 47% 12%;
+    --severity_alert: 28 100% 73%;
+    --severity_alert_dimmed: 28 44% 45%;
+    --severity_detection: 212 71% 71%;
+    --severity_detection_dimmed: 212 40% 45%;
+  }
 }

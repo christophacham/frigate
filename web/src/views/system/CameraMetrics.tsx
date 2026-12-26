@@ -26,6 +26,59 @@ import { useTranslation } from "react-i18next";
 import { CameraNameLabel } from "@/components/camera/FriendlyNameLabel";
 import { resolveCameraName } from "@/hooks/use-camera-friendly-name";
 import { isReplayCamera } from "@/utils/cameraUtil";
+import CameraImage from "@/components/camera/CameraImage";
+import { useAutoFrigateStats } from "@/hooks/use-stats";
+import { activeCameras } from "@/utils/health";
+import { Link } from "react-router-dom";
+import { LuChevronRight } from "react-icons/lu";
+
+function CameraOverview({ config }: { config: FrigateConfig }) {
+  const stats = useAutoFrigateStats();
+  const { t } = useTranslation(["views/administration"]);
+  return (
+    <div className="grid gap-x-5 sm:grid-cols-2 xl:grid-cols-3">
+      {activeCameras(config).map((camera) => {
+        const fps = stats?.cameras[camera.name]?.camera_fps;
+        return (
+          <Link
+            key={camera.name}
+            to={"/settings?camera=" + encodeURIComponent(camera.name)}
+            className="flex min-w-0 items-center gap-3 border-b border-border py-3 text-sm hover:text-selected"
+          >
+            <CameraImage
+              camera={camera.name}
+              className="relative flex aspect-video w-24 shrink-0 items-center justify-center overflow-hidden rounded-md bg-card"
+            />
+            <div className="min-w-0 flex-1">
+              <p className="truncate font-medium smart-capitalize">
+                {resolveCameraName(config, camera)}
+              </p>
+              <div className="flex items-center gap-2 pt-1 text-xs text-muted-foreground">
+                {fps === undefined ? (
+                  t("camera.waiting")
+                ) : (
+                  <>
+                    <span
+                      className={
+                        fps > 0
+                          ? "size-2 rounded-full bg-success"
+                          : "size-2 rounded-full bg-danger"
+                      }
+                    />
+                    {fps > 0
+                      ? t("camera.fps", { fps: fps.toFixed(1) })
+                      : t("camera.offline")}
+                  </>
+                )}
+              </div>
+            </div>
+            <LuChevronRight className="size-4 shrink-0" />
+          </Link>
+        );
+      })}
+    </div>
+  );
+}
 
 type CameraMetricsProps = {
   lastUpdated: number;
@@ -294,6 +347,7 @@ export default function CameraMetrics({
 
   return (
     <div className="scrollbar-container mt-4 flex size-full flex-col gap-3 overflow-y-auto">
+      {config && isActive && <CameraOverview config={config} />}
       <div className="text-sm font-medium text-muted-foreground">
         {t("cameras.overview")}
       </div>

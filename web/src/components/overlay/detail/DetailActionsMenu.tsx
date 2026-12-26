@@ -140,10 +140,11 @@ export default function DetailActionsMenu({
 
   return (
     <DropdownMenu modal={false} open={isOpen} onOpenChange={setIsOpen}>
-      <DropdownMenuTrigger>
-        <div className="rounded" role="button">
-          <HiDotsHorizontal className="size-4 text-muted-foreground" />
-        </div>
+      <DropdownMenuTrigger
+        className="rounded p-1"
+        aria-label={t("itemMenu.more.aria")}
+      >
+        <HiDotsHorizontal className="size-4 text-muted-foreground" />
       </DropdownMenuTrigger>
       <DropdownMenuPortal>
         <DropdownMenuContent align="end">

@@ -80,7 +80,7 @@ async function openPersonMinArea(page: Page) {
   return minArea;
 }
 
-test.describe("object filters additionalProperties entries @medium", () => {
+test.describe("object filters additionalProperties entries @medium @mobile", () => {
   test("clearing a nested filter field deletes only that key on save", async ({
     frigateApp,
   }) => {

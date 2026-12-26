@@ -42,7 +42,7 @@ async function expandStream(page: Page, streamName: string) {
   await headerRow.getByRole("button").last().click();
 }
 
-test.describe("go2rtc streams settings — ffmpeg compat mode @medium", () => {
+test.describe("go2rtc streams settings — ffmpeg compat mode @medium @mobile", () => {
   test("preserves unknown fragments like #timeout= in the URL input", async ({
     frigateApp,
   }) => {

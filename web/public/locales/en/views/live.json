@@ -1,4 +1,21 @@
 {
+  "activity": {
+    "title": "Recent activity",
+    "alerts": "Latest unreviewed alerts in the last hour",
+    "range": "Last 24 hours",
+    "review_one": "Review {{count}} event",
+    "review_other": "Review {{count}} events",
+    "hour": "{{hour}}:00, {{alerts}} alerts, {{detections}} detections",
+    "online": "{{online}} online",
+    "empty": "No activity in the last 24 hours.",
+    "error": "Recent activity is unavailable.",
+    "grid": "Camera grid",
+    "list": "Camera list",
+    "focus": "Focus on one camera",
+    "editLayout": "Edit layout",
+    "zones": "Zones",
+    "otherCameras": "Switch cameras"
+  },
   "documentTitle": {
     "default": "Live - Frigate",
     "withCamera": "{{camera}} - Live - Frigate"

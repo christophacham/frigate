@@ -56,8 +56,8 @@ export default function Statusbar() {
   }, [profilesData]);
 
   return (
-    <div className="absolute bottom-0 left-0 right-0 z-10 flex h-8 w-full items-center justify-between border-t border-secondary-highlight bg-background_alt px-4 dark:text-secondary-foreground">
-      <div className="flex h-full items-center gap-2">
+    <div className="z-10 flex h-7 w-full shrink-0 items-center justify-between gap-2 border-t bg-background_alt px-4 text-muted-foreground [&_.text-sm]:text-xs">
+      <div className="no-scrollbar flex h-full min-w-0 items-center gap-2 overflow-x-auto whitespace-nowrap">
         {cpuPercent && (
           <Link to="/system#general">
             <div className="flex cursor-pointer items-center gap-2 text-sm hover:underline">
@@ -151,7 +151,7 @@ export default function Statusbar() {
             </div>
           ))}
       </div>
-      <div className="no-scrollbar flex h-full max-w-[50%] items-center gap-2 overflow-x-auto">
+      <div className="no-scrollbar flex h-full max-w-[65%] shrink-0 items-center gap-2 overflow-x-auto">
         {!isAdmin ? null : messages.length === 0 ? (
           <Link to="/system#health" className="flex items-center gap-2 text-sm">
             <FaCheck className="size-3 text-green-500" />

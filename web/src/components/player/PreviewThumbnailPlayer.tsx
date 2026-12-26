@@ -1,4 +1,10 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { useApiHost } from "@/api";
 import { isCurrentOrPreviousHour } from "@/utils/dateUtil";
 import {
@@ -36,7 +42,9 @@ type PreviewPlayerProps = {
   scrollLock?: boolean;
   timeRange: TimeRange;
   onTimeUpdate?: (time: number | undefined) => void;
-  setReviewed: (review: ReviewSegment) => void;
+  setReviewed?: (review: ReviewSegment) => void;
+  onSwipeReviewed?: (review: ReviewSegment) => void;
+  children?: React.ReactNode;
   onClick: (review: ReviewSegment, ctrl: boolean, detail: boolean) => void;
 };
 
@@ -46,6 +54,8 @@ export default function PreviewThumbnailPlayer({
   scrollLock = false,
   timeRange,
   setReviewed,
+  onSwipeReviewed = setReviewed,
+  children,
   onClick,
   onTimeUpdate,
 }: PreviewPlayerProps) {
@@ -57,18 +67,24 @@ export default function PreviewThumbnailPlayer({
   // interaction
 
   const [ignoreClick, setIgnoreClick] = useState(false);
+  const longPress = useRef(false);
   const handleOnClick = useCallback(
     (e: React.MouseEvent<HTMLDivElement>) => {
+      // Some touch browsers synthesize a click on release, which would
+      // immediately deselect the event chosen by the long press.
+      if (longPress.current) {
+        longPress.current = false;
+        return;
+      }
       if (!ignoreClick) {
-        onClick(review, e.metaKey, false);
+        onClick(review, e.metaKey || e.ctrlKey, false);
       }
     },
     [ignoreClick, review, onClick],
   );
 
   const handleSetReviewed = useCallback(() => {
-    if (review.end_time && !review.has_been_reviewed) {
-      review.has_been_reviewed = true;
+    if (setReviewed && review.end_time && !review.has_been_reviewed) {
       setReviewed(review);
     }
   }, [review, setReviewed]);
@@ -76,13 +92,16 @@ export default function PreviewThumbnailPlayer({
   const swipeHandlers = useSwipeable({
     onSwipedLeft: () => {
       setPlayback(false);
-      handleSetReviewed();
+      // Grouped review allows an explicit swipe without marking a hover preview.
+      if (review.end_time && !review.has_been_reviewed)
+        onSwipeReviewed?.(review);
     },
     onSwipedRight: () => setPlayback(true),
     preventScrollOnSwipe: true,
   });
 
   useContextMenu(imgRef, () => {
+    longPress.current = isIOS;
     onClick(review, true, false);
   });
 
@@ -204,6 +223,9 @@ export default function PreviewThumbnailPlayer({
       className="relative size-full cursor-pointer"
       onMouseOver={isMobile ? undefined : () => setIsHovered(true)}
       onMouseLeave={isMobile ? undefined : () => setIsHovered(false)}
+      onTouchStartCapture={() => {
+        longPress.current = false;
+      }}
       onClick={handleOnClick}
       onAuxClick={(e) => {
         if (e.button === 1) {
@@ -230,10 +252,10 @@ export default function PreviewThumbnailPlayer({
         className="absolute inset-0"
         imgLoaded={imgLoaded}
       />
-      <div className={`${imgLoaded ? "visible" : "invisible"}`}>
+      <div className={cn("size-full", !imgLoaded && "invisible")}>
         <img
           ref={imgRef}
-          className={`size-full select-none transition-opacity ${
+          className={`size-full select-none object-contain transition-opacity ${
             playingBack ? "opacity-0" : "opacity-100"
           }`}
           style={
@@ -251,6 +273,14 @@ export default function PreviewThumbnailPlayer({
             onImgLoad();
           }}
         />
+        {children ?? renderOverlay()}
+      </div>
+    </div>
+  );
+
+  function renderOverlay() {
+    return (
+      <>
         {!playingBack && (
           <div
             className={cn(
@@ -396,9 +426,9 @@ export default function PreviewThumbnailPlayer({
             </div>
           </div>
         )}
-      </div>
-    </div>
-  );
+      </>
+    );
+  }
 }
 
 type PreviewContentProps = {

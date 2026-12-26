@@ -52,7 +52,6 @@ import { TimeRange, TimelineType } from "@/types/timeline";
 import MobileCameraDrawer from "@/components/overlay/MobileCameraDrawer";
 import MobileTimelineDrawer from "@/components/overlay/MobileTimelineDrawer";
 import MobileReviewSettingsDrawer from "@/components/overlay/MobileReviewSettingsDrawer";
-import Logo from "@/components/Logo";
 import { Skeleton } from "@/components/ui/skeleton";
 import { FaVideo } from "react-icons/fa";
 import { VideoResolutionType } from "@/types/live";
@@ -749,9 +748,6 @@ export function RecordingView({
       <div ref={contentRef} className="flex size-full flex-col pt-2">
         <Toaster closeButton={true} />
         <div className="relative mb-2 flex h-11 w-full items-center justify-between px-2">
-          {isMobile && (
-            <Logo className="absolute inset-x-1/2 h-8 -translate-x-1/2" />
-          )}
           <div className={cn("flex items-center gap-2")}>
             <Button
               className="flex items-center gap-2.5 rounded-lg"

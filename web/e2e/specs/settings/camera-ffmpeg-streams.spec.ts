@@ -85,7 +85,7 @@ async function installRoutes(
 const RESTREAM_RADIO = "Restream (go2rtc)";
 const MANUAL_RADIO = "Manual input path";
 
-test.describe("camera ffmpeg input source toggle @medium", () => {
+test.describe("camera ffmpeg input source toggle @medium @mobile", () => {
   test("manual input defaults to the manual text field", async ({
     frigateApp,
   }) => {

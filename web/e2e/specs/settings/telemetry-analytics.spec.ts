@@ -23,7 +23,7 @@ const PREVIEW = {
   install: { version: "0.19.0-test" },
 };
 
-test.describe("telemetry settings: analytics preview @medium", () => {
+test.describe("telemetry settings: analytics preview @medium @mobile", () => {
   test("shows the report on demand", async ({ frigateApp }) => {
     let requests = 0;
     const page = frigateApp.page;

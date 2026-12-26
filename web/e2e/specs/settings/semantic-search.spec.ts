@@ -63,7 +63,7 @@ async function installRoutes(page: Page, semanticSearch: SemanticSearch) {
   return { capturedConfig: () => lastSavedConfig };
 }
 
-test.describe("semantic search model_size @medium", () => {
+test.describe("semantic search model_size @medium @mobile", () => {
   test("a provider with a defaulted model_size is not dirty on load", async ({
     frigateApp,
   }) => {
@@ -79,9 +79,9 @@ test.describe("semantic search model_size @medium", () => {
     // The provider path is active: model_size shows "Not applicable".
     await expect(frigateApp.page.getByText(NOT_APPLICABLE)).toBeVisible();
 
-    // Give any clearing effect time to fire, then confirm the section stayed
-    // clean (no phantom unsaved-changes banner, Save disabled).
-    await frigateApp.page.waitForTimeout(1000);
+    await expect(
+      frigateApp.page.getByRole("combobox").filter({ hasText: NOT_APPLICABLE }),
+    ).toBeDisabled();
     await expect(frigateApp.page.getByText(UNSAVED)).toBeHidden();
     await expect(
       frigateApp.page.getByRole("button", { name: "Save", exact: true }),

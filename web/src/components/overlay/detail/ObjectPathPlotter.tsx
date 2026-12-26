@@ -143,11 +143,11 @@ export default function ObjectPathPlotter() {
   return (
     <Card className="p-4">
       <CardContent>
-        <div className="mb-4 flex items-center justify-between">
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
           <h2 className="text-2xl font-bold">Tracked Object Paths</h2>
-          <div className="flex space-x-2">
+          <div className="flex min-w-0 flex-wrap gap-2">
             <Select value={selectedCamera} onValueChange={setSelectedCamera}>
-              <SelectTrigger className="w-[180px]">
+              <SelectTrigger className="w-[180px] max-w-full">
                 <SelectValue placeholder="Select camera" />
               </SelectTrigger>
               <SelectContent>
@@ -159,7 +159,7 @@ export default function ObjectPathPlotter() {
               </SelectContent>
             </Select>
             <Select value={timeRange} onValueChange={setTimeRange}>
-              <SelectTrigger className="w-[180px]">
+              <SelectTrigger className="w-[180px] max-w-full">
                 <SelectValue placeholder="Select time range" />
               </SelectTrigger>
               <SelectContent>

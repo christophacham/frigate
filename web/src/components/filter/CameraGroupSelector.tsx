@@ -6,10 +6,10 @@ import {
 } from "@/types/frigateConfig";
 import { isDesktop, isMobile } from "react-device-detect";
 import useSWR from "swr";
-import { MdHome } from "react-icons/md";
+import { LuChevronDown } from "react-icons/lu";
 import { Button, buttonVariants } from "../ui/button";
 import { useCallback, useContext, useEffect, useMemo, useState } from "react";
-import OverflowStrip from "../mobile/OverflowStrip";
+
 import { Tooltip, TooltipContent, TooltipTrigger } from "../ui/tooltip";
 import { LuPencil, LuPlus } from "react-icons/lu";
 import {
@@ -59,7 +59,7 @@ import { toast } from "sonner";
 import ActivityIndicator from "../indicators/activity-indicator";
 import { deleteUserNamespacedKey } from "@/hooks/use-user-persistence";
 import { AuthContext } from "@/context/auth-context";
-import { TooltipPortal } from "@radix-ui/react-tooltip";
+
 import { cn } from "@/lib/utils";
 import * as LuIcons from "react-icons/lu";
 import IconPicker, { IconName, IconRenderer } from "../icons/IconPicker";
@@ -94,25 +94,6 @@ export function CameraGroupSelector({ className }: CameraGroupSelectorProps) {
   const hasFullCameraAccess = useHasFullCameraAccess();
   const isAdmin = useIsAdmin();
 
-  // tooltip
-
-  const [tooltip, setTooltip] = useState<string>();
-  const [timeoutId, setTimeoutId] = useState<NodeJS.Timeout>();
-  const showTooltip = useCallback(
-    (newTooltip: string | undefined) => {
-      if (!newTooltip) {
-        setTooltip(newTooltip);
-
-        if (timeoutId) {
-          clearTimeout(timeoutId);
-        }
-      } else {
-        setTimeoutId(setTimeout(() => setTooltip(newTooltip), 500));
-      }
-    },
-    [timeoutId],
-  );
-
   // groups - use user-namespaced key for persistence to avoid cross-user conflicts
 
   const [group, setGroup, , deleteGroup] = useUserPersistedOverlayState(
@@ -146,72 +127,8 @@ export function CameraGroupSelector({ className }: CameraGroupSelectorProps) {
 
   const [addGroup, setAddGroup] = useState(false);
 
-  const groupButtons = () => {
-    const buttons = [
-      <Button
-        key="default-group"
-        className={cn(
-          "shrink-0",
-          group == "default"
-            ? "bg-blue-900 bg-opacity-60 text-selected focus:bg-blue-900 focus:bg-opacity-60"
-            : "bg-secondary text-secondary-foreground",
-        )}
-        aria-label={t("menu.live.allCameras", { ns: "common" })}
-        size="sm"
-        onClick={() => {
-          if (group) {
-            setGroup("default", true);
-          }
-        }}
-      >
-        <MdHome className="size-5" />
-      </Button>,
-      ...groups.map(([name, config]) => (
-        <Button
-          key={name}
-          className={cn(
-            "shrink-0",
-            group == name
-              ? "bg-blue-900 bg-opacity-60 text-selected focus:bg-blue-900 focus:bg-opacity-60"
-              : "bg-secondary text-secondary-foreground",
-          )}
-          aria-label={t("group.label")}
-          size="sm"
-          onClick={() => {
-            setGroup(name, group != "default");
-          }}
-        >
-          <IconRenderer
-            icon={
-              isValidIconName(config.icon)
-                ? LuIcons[config.icon]
-                : LuIcons.LuFolder
-            }
-            className="size-5"
-          />
-        </Button>
-      )),
-    ];
-
-    if (isAdmin) {
-      buttons.push(
-        <Button
-          key="add-group"
-          className="shrink-0 bg-secondary text-muted-foreground"
-          aria-label={t("group.add")}
-          size="sm"
-          onClick={() => {
-            setAddGroup(true);
-          }}
-        >
-          <LuPencil className="size-5 text-primary-variant" />
-        </Button>,
-      );
-    }
-
-    return buttons;
-  };
-
+  const current = groups.find(([name]) => name === group)?.[0];
+  const allCameras = t("menu.live.allCameras", { ns: "common" });
   return (
     <>
       <NewGroupDialog
@@ -223,102 +140,61 @@ export function CameraGroupSelector({ className }: CameraGroupSelectorProps) {
         deleteGroup={deleteGroup}
         isAdmin={isAdmin}
       />
-      {isDesktop ? (
-        <div
+      <DropdownMenu>
+        <DropdownMenuTrigger
           className={cn(
-            "flex flex-col items-center justify-start gap-2",
+            "flex min-w-0 items-center gap-1 rounded-md text-lg font-semibold tracking-tight hover:text-selected md:text-2xl",
             className,
           )}
+          aria-label={t("group.label")}
         >
-          <Tooltip open={tooltip == "default"}>
-            <TooltipTrigger asChild>
-              <Button
-                className={
-                  group == "default"
-                    ? "bg-blue-900 bg-opacity-60 text-selected focus:bg-blue-900 focus:bg-opacity-60"
-                    : "bg-secondary text-secondary-foreground focus:bg-secondary focus:text-secondary-foreground"
+          <span className="truncate smart-capitalize">
+            {current ?? allCameras}
+          </span>
+          <LuChevronDown className="size-4 shrink-0 text-muted-foreground" />
+        </DropdownMenuTrigger>
+        <DropdownMenuContent
+          align="start"
+          className="max-h-[65dvh] min-w-48 overflow-auto"
+        >
+          <DropdownMenuItem
+            className={cn(!current && "text-selected")}
+            onSelect={() => setGroup("default", true)}
+          >
+            <LuIcons.LuLayoutGrid className="mr-2 size-4" />
+            {allCameras}
+          </DropdownMenuItem>
+          {groups.map(([name, config]) => (
+            <DropdownMenuItem
+              key={name}
+              className={cn(
+                "smart-capitalize",
+                current === name && "text-selected",
+              )}
+              onSelect={() => setGroup(name, group !== "default")}
+            >
+              <IconRenderer
+                icon={
+                  isValidIconName(config.icon)
+                    ? LuIcons[config.icon]
+                    : LuIcons.LuFolder
                 }
-                aria-label={t("menu.live.allCameras", { ns: "common" })}
-                size="xs"
-                onClick={() => (group ? setGroup("default", true) : null)}
-                onMouseEnter={() => showTooltip("default")}
-                onMouseLeave={() => showTooltip(undefined)}
-              >
-                <MdHome className="size-4" />
-              </Button>
-            </TooltipTrigger>
-            <TooltipPortal>
-              <TooltipContent className="" side="right">
-                {t("menu.live.allCameras", { ns: "common" })}
-              </TooltipContent>
-            </TooltipPortal>
-          </Tooltip>
-          {groups.map(([name, config]) => {
-            return (
-              <Tooltip key={name} open={tooltip == name}>
-                <TooltipTrigger asChild>
-                  <Button
-                    className={
-                      group == name
-                        ? "bg-blue-900 bg-opacity-60 text-selected focus:bg-blue-900 focus:bg-opacity-60"
-                        : "bg-secondary text-secondary-foreground"
-                    }
-                    aria-label={t("group.label")}
-                    size="xs"
-                    onClick={() => setGroup(name, group != "default")}
-                    onMouseEnter={() => showTooltip(name)}
-                    onMouseLeave={() => showTooltip(undefined)}
-                  >
-                    <IconRenderer
-                      icon={
-                        isValidIconName(config.icon)
-                          ? LuIcons[config.icon]
-                          : LuIcons.LuFolder
-                      }
-                      className="size-4"
-                    />
-                  </Button>
-                </TooltipTrigger>
-                <TooltipPortal>
-                  <TooltipContent className="smart-capitalize" side="right">
-                    {name}
-                  </TooltipContent>
-                </TooltipPortal>
-              </Tooltip>
-            );
-          })}
-
+                className="mr-2 size-4"
+              />
+              {name}
+            </DropdownMenuItem>
+          ))}
           {isAdmin && (
-            <Tooltip open={tooltip == "edit"}>
-              <TooltipTrigger asChild>
-                <Button
-                  className="bg-secondary text-muted-foreground"
-                  aria-label={t("group.editGroups")}
-                  size="xs"
-                  onClick={() => setAddGroup(true)}
-                  onMouseEnter={() => showTooltip("edit")}
-                  onMouseLeave={() => showTooltip(undefined)}
-                >
-                  <LuPencil className="size-4 text-primary-variant" />
-                </Button>
-              </TooltipTrigger>
-              <TooltipPortal>
-                <TooltipContent side="right">
-                  {t("group.editGroups")}
-                </TooltipContent>
-              </TooltipPortal>
-            </Tooltip>
+            <DropdownMenuItem
+              className="border-t"
+              onSelect={() => setAddGroup(true)}
+            >
+              <LuPencil className="mr-2 size-4" />
+              {t("group.editGroups")}
+            </DropdownMenuItem>
           )}
-        </div>
-      ) : (
-        <OverflowStrip
-          className={className}
-          items={groupButtons()}
-          activeIndex={groups.findIndex(([name]) => name == group) + 1}
-          showAllLabel={t("group.showAll")}
-          showLessLabel={t("group.showLess")}
-        />
-      )}
+        </DropdownMenuContent>
+      </DropdownMenu>
     </>
   );
 }

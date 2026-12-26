@@ -141,7 +141,7 @@ function ValueSettingRow({
 
 export default function UiSettingsView() {
   const { data: config } = useSWR<FrigateConfig>("config");
-  const { t } = useTranslation("views/settings");
+  const { t } = useTranslation(["views/settings", "views/administration"]);
   const { auth } = useContext(AuthContext);
   const username = auth?.user?.username;
 
@@ -333,7 +333,11 @@ export default function UiSettingsView() {
   const [autoLive, setAutoLive] = useUserPersistence("autoLiveView", true);
   const [cameraNames, setCameraName] = useUserPersistence(
     "displayCameraNames",
-    false,
+    true,
+  );
+  const [liveActivity, setLiveActivity] = useUserPersistence(
+    "showLiveActivity",
+    true,
   );
   const [naturalAspect, setNaturalAspect] = useUserPersistence(
     "naturalAspectLayout",
@@ -408,6 +412,13 @@ export default function UiSettingsView() {
   ]);
 
   const liveDashboardSwitchRows = [
+    {
+      id: "live-activity",
+      label: t("activity.title", { ns: "views/administration" }),
+      description: t("activity.description", { ns: "views/administration" }),
+      checked: liveActivity,
+      onCheckedChange: setLiveActivity,
+    },
     {
       id: "auto-live",
       label: t("general.liveDashboard.automaticLiveView.label"),

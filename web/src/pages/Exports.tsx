@@ -1,3 +1,5 @@
+import SavedClips from "@/components/library/SavedClips";
+import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { baseUrl } from "@/api/baseUrl";
 import { useJobStatus } from "@/api/ws";
 import {
@@ -76,17 +78,29 @@ import { useIsAdmin } from "@/hooks/use-is-admin";
 const EXPORT_FILTER_ARRAY_KEYS = ["cameras"];
 
 function Exports() {
-  const { t } = useTranslation(["views/exports"]);
+  const { t } = useTranslation(["views/exports", "views/library"]);
   const isAdmin = useIsAdmin();
 
   useEffect(() => {
-    document.title = t("documentTitle");
+    document.title = t("savedTitle", { ns: "views/library" });
   }, [t]);
 
   // Filters
 
   const [exportFilter, setExportFilter, exportSearchParams] =
     useApiFilterArgs<ExportFilter>(EXPORT_FILTER_ARRAY_KEYS);
+
+  const [section, setSection] = useState(
+    exportSearchParams.section === "exports" || exportFilter?.cameras?.length
+      ? "exports"
+      : "clips",
+  );
+  // A queued export belongs in Exports, not in the device's bookmarks.
+  useSearchEffect("section", (target) => {
+    if (target !== "exports") return false;
+    setSection("exports");
+    return true;
+  });
 
   // Data
 
@@ -125,8 +139,8 @@ function Exports() {
   // manual reload. Once active jobs disappear from the WS feed we also
   // mutate() below to fetch newly-completed exports immediately.
   const { data: rawExports, mutate: updateExports } = useSWR<Export[]>(
-    exportSearchParams && Object.keys(exportSearchParams).length > 0
-      ? ["exports", exportSearchParams]
+    exportSearchParams.cameras
+      ? ["exports", { cameras: exportSearchParams.cameras }]
       : "exports",
     {
       refreshInterval: (latestExports) => {
@@ -310,6 +324,7 @@ function Exports() {
 
     // Use visibleExports so deep links to a still-encoding id don't try
     // to open a player against a half-written video file.
+    setSection("exports");
     setSelected(visibleExports.find((exp) => exp.id == id));
     return true;
   });
@@ -325,6 +340,7 @@ function Exports() {
       return false;
     }
 
+    setSection("cases");
     setSelectedCaseId(caseId);
     return true;
   });
@@ -337,7 +353,7 @@ function Exports() {
   // Clear selection when switching views
   useEffect(() => {
     setSelectedExports([]);
-  }, [selectedCaseId]);
+  }, [selectedCaseId, section]);
 
   const onSelectExport = useCallback(
     (exportItem: Export) => {
@@ -440,6 +456,7 @@ function Exports() {
   useKeyboardListener(
     ["a", "Escape"],
     (key, modifiers) => {
+      if (section !== "exports" && !selectedCaseId) return false;
       if (!modifiers.down) return true;
 
       switch (key) {
@@ -501,6 +518,7 @@ function Exports() {
           await axios.patch(`cases/${exportCaseId}`, payload);
         } else {
           const response = await axios.post("cases", payload);
+          setSection("cases");
           setSelectedCaseId(response.data.id);
         }
 
@@ -596,7 +614,7 @@ function Exports() {
   }, []);
 
   return (
-    <div className="flex size-full flex-col gap-2 overflow-hidden px-1 pt-2 md:p-2">
+    <div className="flex size-full flex-col gap-3 overflow-hidden p-3 md:p-4">
       <Toaster closeButton={true} />
 
       <CaseEditorDialog
@@ -735,205 +753,248 @@ function Exports() {
         </DialogContent>
       </Dialog>
 
-      <div
-        className={cn(
-          "flex w-full flex-col items-start space-y-2 md:mb-2 lg:relative lg:h-10 lg:flex-row lg:items-center lg:space-y-0",
-          isMobileOnly && "mb-2 h-auto flex-wrap gap-2 space-y-0",
-        )}
-      >
-        {selectionMode ? (
-          <ExportActionGroup
-            selectedExports={selectedExports}
-            setSelectedExports={setSelectedExports}
-            context={selectedCase ? "case" : "uncategorized"}
-            cases={cases}
-            currentCaseId={selectedCaseId}
-            mutate={mutate}
-            deleteExports={deleteExports}
-          />
-        ) : (
-          <>
-            <div className="flex w-full items-center gap-2">
-              {selectedCase && (
-                <Button
-                  className="flex items-center gap-2.5 rounded-lg"
-                  aria-label={t("label.back", { ns: "common" })}
-                  size="sm"
-                  onClick={() => setSelectedCaseId(undefined)}
+      {!selectedCase && (
+        <>
+          <div className="flex items-center justify-between">
+            <h1 className="text-xl font-semibold tracking-tight md:text-2xl">
+              {t("savedTitle", { ns: "views/library" })}
+            </h1>
+            {isAdmin && (
+              <Button
+                size="sm"
+                className="gap-2"
+                onClick={() => setCaseDialog({ mode: "create" })}
+              >
+                <LuFolderPlus /> {t("toolbar.newCase")}
+              </Button>
+            )}
+          </div>
+          <Tabs
+            value={section}
+            onValueChange={(next) => {
+              setSection(next);
+              setSearch("");
+            }}
+          >
+            <TabsList className="h-auto justify-start gap-1 bg-transparent p-0">
+              {(["clips", "cases", "exports"] as const).map((tab) => (
+                <TabsTrigger
+                  key={tab}
+                  value={tab}
+                  className="rounded-md data-[state=active]:bg-selected/15 data-[state=active]:text-selected"
                 >
-                  <IoMdArrowRoundBack className="size-5 text-secondary-foreground" />
-                  {!isMobileOnly && (
-                    <div className="text-primary">
-                      {t("button.back", { ns: "common" })}
-                    </div>
-                  )}
-                </Button>
-              )}
-              <Input
-                className="w-full bg-muted md:w-1/2"
-                placeholder={t("search")}
-                value={search}
-                onChange={(e) => setSearch(e.target.value)}
-              />
-            </div>
-            {!selectedCase && (
-              <div className="flex w-full items-center justify-end gap-2">
-                <ExportFilterGroup
-                  className="justify-start"
-                  filter={exportFilter}
-                  filters={["cameras"]}
-                  onUpdateFilter={setExportFilter}
-                />
-                {isAdmin && (
-                  <Button
-                    className="flex items-center gap-2.5 rounded-lg"
-                    variant="default"
-                    size="sm"
-                    onClick={() => setCaseDialog({ mode: "create" })}
-                  >
-                    <LuFolderPlus className="text-secondary-foreground" />
-                    <div className="text-primary">{t("toolbar.newCase")}</div>
-                  </Button>
-                )}
-              </div>
-            )}
-            {selectedCase && (
-              <div className="flex w-full items-center justify-end gap-2">
-                <ExportFilterGroup
-                  className="justify-start"
-                  filter={exportFilter}
-                  filters={["cameras"]}
-                  onUpdateFilter={setExportFilter}
-                />
-                <div className="flex items-center gap-1 md:gap-2">
-                  {selectedCaseHasContent &&
-                    (selectedCaseDownloadReady ? (
-                      <Button
-                        asChild
-                        className="flex items-center gap-2 p-2"
-                        size="sm"
-                        aria-label={t("button.download", { ns: "common" })}
-                      >
-                        <a
-                          download
-                          href={`${baseUrl}api/cases/${selectedCase.id}/download`}
-                        >
-                          {downloadButtonContent}
-                        </a>
-                      </Button>
-                    ) : (
-                      <Button
-                        className="flex items-center gap-2 p-2"
-                        size="sm"
-                        aria-label={t("button.download", { ns: "common" })}
-                        disabled
-                      >
-                        {downloadButtonContent}
-                      </Button>
-                    ))}
-                  {isAdmin && (
-                    <>
-                      <Button
-                        className="flex items-center gap-2 p-2"
-                        size="sm"
-                        aria-label={t("toolbar.addExport")}
-                        onClick={() => setCaseForAddExport(selectedCase)}
-                      >
-                        <LuPlus className="text-secondary-foreground" />
-                        {!isMobile && (
-                          <div className="text-primary">
-                            {t("toolbar.addExport")}
-                          </div>
-                        )}
-                      </Button>
-                      <Button
-                        className="flex items-center gap-2 p-2"
-                        size="sm"
-                        aria-label={t("toolbar.editCase")}
-                        onClick={() =>
-                          setCaseDialog({
-                            mode: "edit",
-                            exportCase: selectedCase,
-                          })
-                        }
-                      >
-                        <LuPencil className="text-secondary-foreground" />
-                        {!isMobile && (
-                          <div className="text-primary">
-                            {t("toolbar.editCase")}
-                          </div>
-                        )}
-                      </Button>
-                      <Button
-                        className="flex items-center gap-2 p-2"
-                        size="sm"
-                        aria-label={t("toolbar.deleteCase")}
-                        onClick={() => setCaseToDelete(selectedCase)}
-                      >
-                        <LuTrash2 className="text-secondary-foreground" />
-                        {!isMobile && (
-                          <div className="text-primary">
-                            {t("toolbar.deleteCase")}
-                          </div>
-                        )}
-                      </Button>
-                    </>
-                  )}
-                </div>
-              </div>
-            )}
-          </>
-        )}
-      </div>
-
-      {selectedCase ? (
-        <CaseView
-          contentRef={contentRef}
-          selectedCase={selectedCase}
-          exports={exportsByCase[selectedCase.id] || []}
-          availableExports={uncategorizedExports}
-          activeJobs={activeJobsByCase[selectedCase.id] || []}
-          search={search}
-          selectedExports={selectedExports}
-          selectionMode={selectionMode}
-          isLoading={cases === undefined || rawExports === undefined}
-          onSelectExport={onSelectExport}
-          setSelected={setSelected}
-          renameClip={onHandleRename}
-          setDeleteClip={setDeleteClip}
-          onAssignToCase={setExportToAssign}
-          onRemoveFromCase={handleRemoveExportFromCase}
-          onAddExport={() => setCaseForAddExport(selectedCase)}
+                  {t(tab, { ns: "views/library" })}
+                </TabsTrigger>
+              ))}
+            </TabsList>
+          </Tabs>
+        </>
+      )}
+      {section === "clips" && !selectedCase ? (
+        <SavedClips
+          onExport={(caseId) => {
+            mutate();
+            updateActiveJobs();
+            setSection(caseId ? "cases" : "exports");
+            if (caseId) setSelectedCaseId(caseId);
+          }}
         />
       ) : (
-        <AllExportsView
-          contentRef={contentRef}
-          search={search}
-          cases={filteredCases}
-          exports={exports}
-          exportsByCase={exportsByCase}
-          activeJobs={activeJobsByCase["none"] || []}
-          pendingCaseIds={pendingCaseIds}
-          selectedExports={selectedExports}
-          selectionMode={selectionMode}
-          isLoading={cases === undefined || rawExports === undefined}
-          onSelectExport={onSelectExport}
-          setSelectedCaseId={setSelectedCaseId}
-          onEditCase={(exportCase) =>
-            setCaseDialog({ mode: "edit", exportCase })
-          }
-          onDeleteCase={setCaseToDelete}
-          setSelected={setSelected}
-          renameClip={onHandleRename}
-          setDeleteClip={setDeleteClip}
-          onAssignToCase={setExportToAssign}
-        />
+        <>
+          <div
+            className={cn(
+              "flex w-full items-center gap-2",
+              (selectedCase || selectionMode) && "flex-wrap lg:flex-nowrap",
+            )}
+          >
+            {selectionMode ? (
+              <ExportActionGroup
+                selectedExports={selectedExports}
+                setSelectedExports={setSelectedExports}
+                context={selectedCase ? "case" : "uncategorized"}
+                cases={cases}
+                currentCaseId={selectedCaseId}
+                mutate={mutate}
+                deleteExports={deleteExports}
+              />
+            ) : (
+              <>
+                <div className="flex w-full items-center gap-2">
+                  {selectedCase && (
+                    <Button
+                      className="flex items-center gap-2.5 rounded-lg"
+                      aria-label={t("label.back", { ns: "common" })}
+                      size="sm"
+                      onClick={() => setSelectedCaseId(undefined)}
+                    >
+                      <IoMdArrowRoundBack className="size-5 text-secondary-foreground" />
+                      {!isMobileOnly && (
+                        <div className="text-primary">
+                          {t("button.back", { ns: "common" })}
+                        </div>
+                      )}
+                    </Button>
+                  )}
+                  <Input
+                    className="w-full bg-muted"
+                    placeholder={t("search")}
+                    value={search}
+                    onChange={(e) => setSearch(e.target.value)}
+                  />
+                </div>
+                {!selectedCase && (
+                  <div className="flex items-center justify-end gap-2">
+                    <ExportFilterGroup
+                      className="justify-start"
+                      filter={exportFilter}
+                      filters={["cameras"]}
+                      onUpdateFilter={setExportFilter}
+                    />
+                  </div>
+                )}
+                {selectedCase && (
+                  <div className="flex items-center justify-end gap-2">
+                    <ExportFilterGroup
+                      className="justify-start"
+                      filter={exportFilter}
+                      filters={["cameras"]}
+                      onUpdateFilter={setExportFilter}
+                    />
+                    <div className="flex items-center gap-1 md:gap-2">
+                      {selectedCaseHasContent &&
+                        (selectedCaseDownloadReady ? (
+                          <Button
+                            asChild
+                            className="flex items-center gap-2 p-2"
+                            size="sm"
+                            aria-label={t("button.download", { ns: "common" })}
+                          >
+                            <a
+                              download
+                              href={`${baseUrl}api/cases/${selectedCase.id}/download`}
+                            >
+                              {downloadButtonContent}
+                            </a>
+                          </Button>
+                        ) : (
+                          <Button
+                            className="flex items-center gap-2 p-2"
+                            size="sm"
+                            aria-label={t("button.download", { ns: "common" })}
+                            disabled
+                          >
+                            {downloadButtonContent}
+                          </Button>
+                        ))}
+                      {isAdmin && (
+                        <>
+                          <Button
+                            className="flex items-center gap-2 p-2"
+                            size="sm"
+                            aria-label={t("toolbar.addExport")}
+                            onClick={() => setCaseForAddExport(selectedCase)}
+                          >
+                            <LuPlus className="text-secondary-foreground" />
+                            {!isMobile && (
+                              <div className="text-primary">
+                                {t("toolbar.addExport")}
+                              </div>
+                            )}
+                          </Button>
+                          <Button
+                            className="flex items-center gap-2 p-2"
+                            size="sm"
+                            aria-label={t("toolbar.editCase")}
+                            onClick={() =>
+                              setCaseDialog({
+                                mode: "edit",
+                                exportCase: selectedCase,
+                              })
+                            }
+                          >
+                            <LuPencil className="text-secondary-foreground" />
+                            {!isMobile && (
+                              <div className="text-primary">
+                                {t("toolbar.editCase")}
+                              </div>
+                            )}
+                          </Button>
+                          <Button
+                            className="flex items-center gap-2 p-2"
+                            size="sm"
+                            aria-label={t("toolbar.deleteCase")}
+                            onClick={() => setCaseToDelete(selectedCase)}
+                          >
+                            <LuTrash2 className="text-secondary-foreground" />
+                            {!isMobile && (
+                              <div className="text-primary">
+                                {t("toolbar.deleteCase")}
+                              </div>
+                            )}
+                          </Button>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </>
+            )}
+          </div>
+
+          {selectedCase ? (
+            <CaseView
+              contentRef={contentRef}
+              selectedCase={selectedCase}
+              exports={exportsByCase[selectedCase.id] || []}
+              availableExports={uncategorizedExports}
+              activeJobs={activeJobsByCase[selectedCase.id] || []}
+              search={search}
+              selectedExports={selectedExports}
+              selectionMode={selectionMode}
+              isLoading={cases === undefined || rawExports === undefined}
+              onSelectExport={onSelectExport}
+              setSelected={setSelected}
+              renameClip={onHandleRename}
+              setDeleteClip={setDeleteClip}
+              onAssignToCase={setExportToAssign}
+              onRemoveFromCase={handleRemoveExportFromCase}
+              onAddExport={() => setCaseForAddExport(selectedCase)}
+            />
+          ) : (
+            <AllExportsView
+              contentRef={contentRef}
+              search={search}
+              cases={section === "cases" ? filteredCases : undefined}
+              exports={section === "exports" ? exports : []}
+              exportsByCase={exportsByCase}
+              activeJobs={
+                section === "exports" ? activeJobsByCase["none"] || [] : []
+              }
+              pendingCaseIds={pendingCaseIds}
+              selectedExports={selectedExports}
+              selectionMode={selectionMode}
+              isLoading={cases === undefined || rawExports === undefined}
+              onSelectExport={onSelectExport}
+              setSelectedCaseId={setSelectedCaseId}
+              onEditCase={(exportCase) =>
+                setCaseDialog({ mode: "edit", exportCase })
+              }
+              onDeleteCase={setCaseToDelete}
+              setSelected={setSelected}
+              renameClip={onHandleRename}
+              setDeleteClip={setDeleteClip}
+              onAssignToCase={setExportToAssign}
+              showCases={section === "cases"}
+            />
+          )}
+        </>
       )}
     </div>
   );
 }
 
 type AllExportsViewProps = {
+  showCases: boolean;
   contentRef: MutableRefObject<HTMLDivElement | null>;
   search: string;
   cases?: ExportCase[];
@@ -954,6 +1015,7 @@ type AllExportsViewProps = {
   onAssignToCase: (e: Export) => void;
 };
 function AllExportsView({
+  showCases,
   contentRef,
   search,
   cases,
@@ -973,7 +1035,7 @@ function AllExportsView({
   setDeleteClip,
   onAssignToCase,
 }: AllExportsViewProps) {
-  const { t } = useTranslation(["views/exports"]);
+  const { t } = useTranslation(["views/exports", "views/library"]);
 
   // Filter
 
@@ -1082,7 +1144,9 @@ function AllExportsView({
       ) : (
         <div className="absolute left-1/2 top-1/2 flex -translate-x-1/2 -translate-y-1/2 flex-col items-center justify-center text-center">
           <LuFolderX className="size-16" />
-          {t("noExports")}
+          {showCases
+            ? t("emptyCases", { ns: "views/library" })
+            : t("noExports")}
         </div>
       )}
     </div>

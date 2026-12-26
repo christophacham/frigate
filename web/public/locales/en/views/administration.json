@@ -1,0 +1,39 @@
+{
+  "activity": {
+    "description": "Show the activity timeline and recent events below the camera wall.",
+    "title": "Recent activity"
+  },
+  "allSettings": "All settings",
+  "camera": {
+    "detection": "Track objects in this camera view.",
+    "fps": "{{fps}} fps",
+    "history": "Camera history",
+    "live": "Open live view",
+    "offline": "Offline",
+    "recording": "Keep video for later playback.",
+    "retention": "Continuous retention",
+    "select": "Select a camera",
+    "waiting": "Waiting for data"
+  },
+  "cameras": "Cameras",
+  "checkCameras": "Check cameras",
+  "cpu": "CPU usage",
+  "live": "Live view",
+  "online": "{{online}} of {{total}} cameras online",
+  "overview": "Overview",
+  "skipped_one": "Skipped detections on {{count}} camera",
+  "skipped_other": "Skipped detections on {{count}} cameras",
+  "review": {
+    "gap": "Group nearby events",
+    "gapHint": "The gap between events can be up to this long. Groups accept new events for five minutes.",
+    "off": "Off",
+    "title": "Review",
+    "unreviewed": "Only show unreviewed events"
+  },
+  "zones": {
+    "edit": "Edit masks and zones",
+    "hide": "Hide zones",
+    "show": "Show zones",
+    "title": "Detection zones"
+  }
+}

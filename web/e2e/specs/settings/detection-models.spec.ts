@@ -147,7 +147,7 @@ const openPage = async (frigateApp: {
   await frigateApp.goto(PAGE);
 };
 
-test.describe("Detection models settings @high", () => {
+test.describe("Detection models settings @high @mobile", () => {
   test("renders a card per configured model", async ({ frigateApp }) => {
     await installRoutes(frigateApp.page, [
       { scene: "default", devices: ["cpu"] },

@@ -1,7 +1,7 @@
 /**
  * Navigation tests -- CRITICAL tier.
  *
- * Covers sidebar (desktop) / bottombar (mobile) link set, conditional
+ * Covers responsive header link set, conditional
  * nav items (faces, chat, classification), settings menu navigation,
  * unknown-route redirect to /, and mobile-specific nav behaviors.
  */
@@ -29,10 +29,9 @@ test.describe("Navigation — primary links @critical", () => {
     }
   });
 
-  test("logo links home on desktop", async ({ frigateApp }) => {
-    test.skip(frigateApp.isMobile, "Sidebar logo is desktop-only");
+  test("logo links home", async ({ frigateApp }) => {
     await frigateApp.goto("/review");
-    await frigateApp.page.locator("aside a[href='/']").first().click();
+    await frigateApp.page.locator("header a[href='/']").first().click();
     await expect(frigateApp.page).toHaveURL(/\/$/);
   });
 
@@ -51,28 +50,28 @@ test.describe("Navigation — conditional items @critical", () => {
     frigateApp,
   }) => {
     await frigateApp.goto("/");
+    await frigateApp.page.getByRole("button", { name: "More options" }).click();
     await expect(
       frigateApp.page.locator('a[href="/faces"]').first(),
     ).toHaveCount(0);
   });
 
-  test("/faces is visible when face_recognition.enabled is true (desktop)", async ({
+  test("/faces is visible when face_recognition.enabled is true", async ({
     frigateApp,
   }) => {
-    test.skip(frigateApp.isMobile, "Desktop sidebar");
     await frigateApp.installDefaults({
       config: { face_recognition: { enabled: true } },
     });
     await frigateApp.goto("/");
+    await frigateApp.page.getByRole("button", { name: "More options" }).click();
     await expect(
       frigateApp.page.locator('a[href="/faces"]').first(),
     ).toBeVisible();
   });
 
-  test("/chat is hidden when no agent has the chat role (desktop)", async ({
+  test("/chat is hidden when no agent has the chat role", async ({
     frigateApp,
   }) => {
-    test.skip(frigateApp.isMobile, "Desktop sidebar");
     await frigateApp.installDefaults({
       config: {
         genai: {
@@ -85,15 +84,15 @@ test.describe("Navigation — conditional items @critical", () => {
       },
     });
     await frigateApp.goto("/");
+    await frigateApp.page.getByRole("button", { name: "More options" }).click();
     await expect(
       frigateApp.page.locator('a[href="/chat"]').first(),
     ).toHaveCount(0);
   });
 
-  test("/chat is visible when an agent has the chat role (desktop)", async ({
+  test("/chat is visible when an agent has the chat role", async ({
     frigateApp,
   }) => {
-    test.skip(frigateApp.isMobile, "Desktop sidebar");
     await frigateApp.installDefaults({
       config: {
         genai: {
@@ -106,6 +105,7 @@ test.describe("Navigation — conditional items @critical", () => {
       },
     });
     await frigateApp.goto("/");
+    await frigateApp.page.getByRole("button", { name: "More options" }).click();
     await expect(
       frigateApp.page.locator('a[href="/chat"]').first(),
     ).toBeVisible();
@@ -114,8 +114,8 @@ test.describe("Navigation — conditional items @critical", () => {
   test("/classification is visible for admin on desktop", async ({
     frigateApp,
   }) => {
-    test.skip(frigateApp.isMobile, "Desktop sidebar");
     await frigateApp.goto("/");
+    await frigateApp.page.getByRole("button", { name: "More options" }).click();
     await expect(
       frigateApp.page.locator('a[href="/classification"]').first(),
     ).toBeVisible();
@@ -123,10 +123,7 @@ test.describe("Navigation — conditional items @critical", () => {
 });
 
 test.describe("Navigation — settings menu (desktop) @critical", () => {
-  test.skip(
-    ({ frigateApp }) => frigateApp.isMobile,
-    "Sidebar settings menu is desktop-only",
-  );
+  test.skip(({ frigateApp }) => frigateApp.isMobile, "Desktop dropdown");
 
   const TARGETS = [
     { label: "Settings", url: /\/settings/ },
@@ -138,10 +135,9 @@ test.describe("Navigation — settings menu (desktop) @critical", () => {
   for (const target of TARGETS) {
     test(`menu → ${target.label} navigates`, async ({ frigateApp }) => {
       await frigateApp.goto("/");
-      const gear = frigateApp.page
-        .locator("aside .mb-8 div[class*='cursor-pointer']")
-        .first();
-      await gear.click();
+      await frigateApp.page
+        .getByRole("button", { name: "More options" })
+        .click();
       await frigateApp.page.getByLabel(target.label, { exact: true }).click();
       await expect(frigateApp.page).toHaveURL(target.url);
     });
@@ -149,12 +145,30 @@ test.describe("Navigation — settings menu (desktop) @critical", () => {
 });
 
 test.describe("Navigation — mobile @critical @mobile", () => {
-  test("mobile bottombar visible, sidebar not rendered", async ({
+  test("the object path time picker fits on a narrow screen", async ({
     frigateApp,
   }) => {
+    await frigateApp.page.setViewportSize({ width: 390, height: 844 });
+    await frigateApp.goto("/playground");
+    const picker = frigateApp.page
+      .getByRole("combobox")
+      .filter({ hasText: "Last 24 hours" });
+    await expect(picker).toBeInViewport({ ratio: 0.99 });
+    await picker.click();
+    await expect(
+      frigateApp.page.getByRole("option", { name: "Last 6 hours" }),
+    ).toBeVisible();
+  });
+
+  test("mobile header shows labeled destinations", async ({ frigateApp }) => {
     test.skip(!frigateApp.isMobile, "Mobile-only");
     await frigateApp.goto("/");
-    await expect(frigateApp.page.locator("aside")).toHaveCount(0);
+    await expect(frigateApp.page.locator("header nav a")).toHaveText([
+      "Live",
+      "Review",
+      "Search",
+      "Saved",
+    ]);
     for (const route of PRIMARY_ROUTES) {
       await expect(
         frigateApp.page.locator(`a[href="${route}"]`).first(),
@@ -165,7 +179,7 @@ test.describe("Navigation — mobile @critical @mobile", () => {
   test("mobile nav survives route change", async ({ frigateApp }) => {
     test.skip(!frigateApp.isMobile, "Mobile-only");
     await frigateApp.goto("/");
-    const reviewLink = frigateApp.page.locator('a[href="/review"]').first();
+    const reviewLink = frigateApp.page.locator('header a[href="/review"]');
     await reviewLink.click();
     await expect(frigateApp.page).toHaveURL(/\/review/);
     await expect(

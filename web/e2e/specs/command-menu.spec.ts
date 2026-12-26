@@ -169,7 +169,7 @@ test.describe("Command menu - navigating @high", () => {
     await frigateApp.goto("/");
     await openMenu(frigateApp);
     await frigateApp.page.keyboard.type("export");
-    await commands(frigateApp, "Export").first().click();
+    await commands(frigateApp, "Saved").first().click();
     await expect(frigateApp.page).toHaveURL(/\/export$/);
 
     await expect
@@ -184,7 +184,7 @@ test.describe("Command menu - navigating @high", () => {
     ).toHaveText("Recent");
     await expect(
       frigateApp.page.locator('[cmdk-item][data-value^="recent-"]'),
-    ).toHaveText(["Export"]);
+    ).toHaveText(["Saved"]);
   });
 });
 

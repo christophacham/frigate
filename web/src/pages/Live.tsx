@@ -163,6 +163,7 @@ function Live() {
       ) : selectedCamera ? (
         <LiveCameraView
           key={selectedCameraName}
+          cameras={cameras}
           config={config}
           camera={selectedCamera}
           supportsFullscreen={supportsFullScreen}

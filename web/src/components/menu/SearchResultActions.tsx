@@ -31,7 +31,6 @@ import {
 } from "@/components/ui/alert-dialog";
 import useSWR from "swr";
 import { Trans, useTranslation } from "react-i18next";
-import BlurredIconButton from "../button/BlurredIconButton";
 import { useIsAdmin } from "@/hooks/use-is-admin";
 import { useNavigate } from "react-router-dom";
 
@@ -273,10 +272,11 @@ export default function SearchResultActions({
       ) : (
         <>
           <DropdownMenu>
-            <DropdownMenuTrigger asChild>
-              <BlurredIconButton aria-label={t("itemMenu.more.aria")}>
-                <FiMoreVertical className="size-5" />
-              </BlurredIconButton>
+            <DropdownMenuTrigger
+              aria-label={t("itemMenu.more.aria")}
+              className="rounded-md p-1 text-white drop-shadow hover:bg-black/60 focus-visible:bg-black/60"
+            >
+              <FiMoreVertical className="size-5" />
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end">{menuItems}</DropdownMenuContent>
           </DropdownMenu>

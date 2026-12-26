@@ -485,16 +485,9 @@ test.describe("WebRTC availability gating @critical @mobile", () => {
 
     await frigateApp.goto("/#front_door");
 
-    // Open the mobile camera-settings drawer. The camera controls render a
-    // second dialog-popup trigger (the FaCog settings toggle) after the global
-    // header menu; wait for both to exist, then click the last one.
-    const dialogTriggers = frigateApp.page.locator(
-      'button[aria-haspopup="dialog"]',
-    );
-    await expect(dialogTriggers).toHaveCount(2, { timeout: 10_000 });
-    const settingsTrigger = dialogTriggers.last();
-    await settingsTrigger.scrollIntoViewIfNeeded();
-    await settingsTrigger.click();
+    await frigateApp.page
+      .getByRole("button", { name: "Front Door Settings" })
+      .click();
 
     // The drawer renders a "Streaming Technology" label above its select.
     // Anchor on that label, then open the combobox in the same field block.

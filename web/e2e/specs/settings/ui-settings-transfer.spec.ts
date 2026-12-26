@@ -160,6 +160,8 @@ test.describe("UI settings import/export @medium", () => {
       [OUTDOOR_LAYOUT_KEY]: OUTDOOR_LAYOUT,
       [STREAMING_KEY]: STREAMING_SETTINGS,
       "playbackRate:admin": 2,
+      "reviewGroupGap:admin": 30,
+      "showLiveActivity:admin": false,
     });
 
     const downloadPromise = frigateApp.page.waitForEvent("download");
@@ -181,6 +183,8 @@ test.describe("UI settings import/export @medium", () => {
     expect(payload.sections.layouts.outdoor).toEqual(OUTDOOR_LAYOUT);
     expect(payload.sections.streaming).toEqual(STREAMING_SETTINGS);
     expect(payload.sections.preferences.playbackRate).toBe(2);
+    expect(payload.sections.preferences.reviewGroupGap).toBe(30);
+    expect(payload.sections.preferences.showLiveActivity).toBe(false);
   });
 
   test("exports only layouts built for the current tile sizing mode", async ({

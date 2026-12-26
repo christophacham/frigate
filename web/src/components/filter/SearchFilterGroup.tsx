@@ -231,7 +231,7 @@ export default function SearchFilterGroup({
         filterValues={filterValues}
         onUpdateFilter={onUpdateFilter}
       />
-      {filters.includes("sort") && Object.keys(filter ?? {}).length > 0 && (
+      {filters.includes("sort") && (
         <SortTypeButton
           availableSortTypes={availableSortTypes ?? []}
           defaultSortType={defaultSortType}
@@ -505,7 +505,7 @@ function SortTypeButton({
           : "default"
       }
       className="flex items-center gap-2 smart-capitalize"
-      aria-label={t("labels.label")}
+      aria-label={t("sort.label")}
     >
       <MdSort
         className={`${selectedSortType != defaultSortType && selectedSortType != undefined ? "text-selected-foreground" : "text-secondary-foreground"}`}

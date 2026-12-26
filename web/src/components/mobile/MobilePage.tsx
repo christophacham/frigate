@@ -10,7 +10,6 @@ import { createPortal } from "react-dom";
 import { motion, AnimatePresence } from "framer-motion";
 import { IoMdArrowRoundBack } from "react-icons/io";
 import { cn } from "@/lib/utils";
-import { isPWA } from "@/utils/isPWA";
 import { Button } from "@/components/ui/button";
 import { useTranslation } from "react-i18next";
 import { useHistoryBack } from "@/hooks/use-history-back";
@@ -78,27 +77,6 @@ export function MobilePageTrigger({
   );
 }
 
-type MobilePagePortalProps = {
-  children: React.ReactNode;
-  container?: HTMLElement;
-};
-
-export function MobilePagePortal({
-  children,
-  container,
-}: MobilePagePortalProps) {
-  const [mounted, setMounted] = useState(false);
-
-  useEffect(() => {
-    setMounted(true);
-    return () => setMounted(false);
-  }, []);
-
-  if (!mounted) return null;
-
-  return createPortal(children, container || document.body);
-}
-
 type MobilePageContentProps = {
   children: React.ReactNode;
   className?: string;
@@ -140,18 +118,15 @@ export function MobilePageContent({
     }
   }, [context.open, scrollerRef]);
 
-  return (
+  // Anchor every sheet to the page, including nested editors. The shell
+  // already accounts for the navigation height and installed-app safe areas.
+  return createPortal(
     <AnimatePresence>
       {isVisible && (
         <motion.div
           ref={containerRef}
-          className={cn(
-            "fixed inset-0 z-50 bg-background",
-            isPWA
-              ? "mb-[calc(3rem+env(safe-area-inset-bottom))] md:mb-[calc(4rem+env(safe-area-inset-bottom))]"
-              : "mb-12 md:mb-16",
-            className,
-          )}
+          data-testid="mobile-page"
+          className={cn("absolute inset-0 z-50 bg-background", className)}
           initial={{ x: "100%" }}
           animate={{ x: context.open ? 0 : "100%" }}
           exit={{ x: "100%" }}
@@ -161,7 +136,8 @@ export function MobilePageContent({
           {children}
         </motion.div>
       )}
-    </AnimatePresence>
+    </AnimatePresence>,
+    document.getElementById("pageRoot") ?? document.body,
   );
 }
 

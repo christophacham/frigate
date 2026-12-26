@@ -84,8 +84,19 @@ export class ApiMocker {
     const config = configFactory(overrides?.config);
     const profile = overrides?.profile ?? adminProfile();
     const stats = statsFactory(overrides?.stats);
+    // The JSON fixture uses ISO dates. The review endpoint returns Unix seconds.
     const reviews =
-      overrides?.reviews ?? (loadMockJson("reviews.json") as unknown[]);
+      overrides?.reviews ??
+      (
+        loadMockJson("reviews.json") as {
+          start_time: string;
+          end_time: string | null;
+        }[]
+      ).map((item) => ({
+        ...item,
+        start_time: Date.parse(item.start_time) / 1000,
+        end_time: item.end_time ? Date.parse(item.end_time) / 1000 : null,
+      }));
     const events =
       overrides?.events ?? (loadMockJson("events.json") as unknown[]);
     const exports =
@@ -131,6 +142,45 @@ export class ApiMocker {
     // rendered state, breaking tests that navigate to /export.
     await this.page.route("**/api/jobs/export", (route) =>
       route.fulfill({ json: [] }),
+    );
+
+    // These queries return arrays, even with no matching activity or faces.
+    // Otherwise a static preview can serve the HTML shell for an unmatched GET.
+    await this.page.route("**/api/review/activity/motion**", (route) =>
+      route.fulfill({ json: [] }),
+    );
+    await this.page.route("**/api/event_ids**", (route) =>
+      route.fulfill({ json: [] }),
+    );
+    await this.page.route(/\/api\/timeline(\?|$)/, (route) =>
+      route.fulfill({ json: [] }),
+    );
+    await this.page.route(/\/api\/[^/]+\/recordings(\?|$)/, (route) =>
+      route.fulfill({ json: [] }),
+    );
+
+    await this.page.route("**/api/stats/history**", (route) =>
+      route.fulfill({ json: [stats] }),
+    );
+    await this.page.route("**/api/recordings/unavailable**", (route) =>
+      route.fulfill({ json: [] }),
+    );
+    await this.page.route("**/api/*/recordings/coverage**", (route) =>
+      route.fulfill({
+        json: { spans: [], streams: {}, codecs_compatible: true },
+      }),
+    );
+    await this.page.route("**/api/recordings/storage**", (route) =>
+      route.fulfill({ json: {} }),
+    );
+    await this.page.route("**/api/ffmpeg/presets", (route) =>
+      route.fulfill({
+        json: {
+          hwaccel_args: ["preset-vaapi", "preset-nvidia"],
+          input_args: ["preset-rtsp-generic"],
+          output_args: { record: ["preset-record-generic"], detect: [] },
+        },
+      }),
     );
 
     // Recordings summary
@@ -308,7 +358,7 @@ export class MediaMocker {
 
   async install() {
     // Camera snapshots
-    await this.page.route("**/api/*/latest.jpg**", (route) =>
+    await this.page.route("**/api/*/latest.{jpg,webp}**", (route) =>
       route.fulfill({
         contentType: "image/png",
         body: PLACEHOLDER_PNG,
@@ -346,6 +396,10 @@ export class MediaMocker {
         contentType: "application/vnd.apple.mpegurl",
         body: "#EXTM3U\n#EXT-X-ENDLIST\n",
       }),
+    );
+    // Tracking details fetches a JSON manifest separately from the playlist.
+    await this.page.route("**/api/vod/clip/**", (route) =>
+      route.fulfill({ json: { sequences: [] } }),
     );
 
     // Live streams

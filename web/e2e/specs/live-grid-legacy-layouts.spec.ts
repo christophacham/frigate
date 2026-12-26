@@ -178,10 +178,6 @@ test.describe("Live grid 0.18 layouts on mobile @critical @mobile", () => {
 
     // the static grid never reads a stored layout, so nothing can cover Birdseye
     await expect(frigateApp.page.locator(".react-grid-item")).toHaveCount(0);
-    await expect(
-      frigateApp.page.locator(
-        "#pageRoot .aspect-video:not([data-camera]):not(:has([data-camera]))",
-      ),
-    ).toBeVisible();
+    await expect(frigateApp.page.getByTestId("birdseye-tile")).toBeVisible();
   });
 });

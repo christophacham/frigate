@@ -68,7 +68,7 @@ async function installRoutes(page: Page, audio: AudioState) {
   });
 }
 
-test.describe("runtime overrides @medium", () => {
+test.describe("runtime overrides @medium @mobile", () => {
   test("a runtime-only toggle gets its own wording and a field marker", async ({
     frigateApp,
   }) => {
