@@ -87,13 +87,15 @@ class CameraState:
 
     def get_current_frame(self, draw_options: dict[str, Any] = {}) -> np.ndarray:
         with self.current_frame_lock:
-            frame_copy = np.copy(self._current_frame)
+            frame = self._current_frame
             frame_time = self.current_frame_time
             tracked_objects = {k: v.to_dict() for k, v in self.tracked_objects.items()}
             motion_boxes = self.motion_boxes.copy()
             regions = self.regions.copy()
 
-        frame_copy = cv2.cvtColor(frame_copy, cv2.COLOR_YUV2BGR_I420)  # type: ignore[assignment]
+        # The local reference keeps the read lock through conversion. Only the
+        # BGR result is writable, so overlay drawing never changes cached pixels.
+        frame_copy = cv2.cvtColor(frame, cv2.COLOR_YUV2BGR_I420)
         # draw on the frame
         if draw_options.get("mask"):
             mask_overlay = np.where(self.camera_config.motion.rasterized_mask == [0])  # type: ignore[attr-defined]
@@ -321,6 +323,11 @@ class CameraState:
             )
             with self.current_frame_lock:
                 self.tracked_objects.clear()
+                self.best_objects.clear()
+                self.frame_cache.clear()
+                self._current_frame = np.zeros(current_shape, np.uint8)
+                self.current_frame_time = 0.0
+                self.previous_frame_id = None
                 self.motion_boxes = []
                 self.regions = []
             self._last_frame_shape = current_shape
@@ -350,7 +357,7 @@ class CameraState:
         if self._discard_stale_resolution_state(current_detections):
             return
 
-        current_frame = self.frame_manager.get(
+        current_frame = self.frame_manager.get_pinned(
             frame_name, self.camera_config.frame_shape_yuv, frame_time
         )
 
@@ -371,16 +378,13 @@ class CameraState:
                 current_detections[id],
             )
 
-            # Skip caching when the frame buffer isn't readable — e.g.
-            # frame_manager.get returned None because the SHM segment was
-            # unlinked or hasn't been recreated yet during a camera
-            # add/remove cycle.
-            if current_frame is not None:
+            # All objects on this frame share one read-only mapping.
+            if current_frame is not None and frame_time not in self.frame_cache:
                 logger.debug(
                     f"{self.name}: New object, adding {frame_time} to frame cache for {id}"
                 )
                 self.frame_cache[frame_time] = {
-                    "frame": np.copy(current_frame),
+                    "frame": current_frame,
                     "object_id": id,
                 }
 
@@ -430,7 +434,7 @@ class CameraState:
                         f"{self.name}: Existing object, adding {frame_time} to frame cache for {id}"
                     )
                     self.frame_cache[frame_time] = {
-                        "frame": np.copy(current_frame),
+                        "frame": current_frame,
                         "object_id": id,
                     }
 
@@ -602,9 +606,9 @@ class CameraState:
 
             if current_frame is not None:
                 self.current_frame_time = frame_time
-                self._current_frame = np.copy(current_frame)
+                self._current_frame = current_frame
 
-            self.previous_frame_id = frame_name
+                self.previous_frame_id = frame_name
 
     def send_mqtt_snapshot(self, new_obj: TrackedObject, object_type: str) -> None:
         for c in self.callbacks["snapshot"]:

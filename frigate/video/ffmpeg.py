@@ -89,6 +89,7 @@ def capture_frames(
     frame_rate.start()
     skipped_eps = EventsPerSecond()
     skipped_eps.start()
+    last_queued_index: int | None = None
     frame_times = frame_manager.frame_times(config.name)
     if frame_times is None:
         logger.error(
@@ -108,25 +109,40 @@ def capture_frames(
         fps.value = frame_rate.eps()
         skipped_fps.value = skipped_eps.eps()
         current_frame.value = datetime.now().timestamp()
-        frame_name = f"{config.name}_frame{frame_index}"
-        frame_buffer = frame_manager.write(frame_name)
-        if frame_buffer is None:
-            logger.error(
-                "%s: Frame buffer %s is unavailable, exiting capture thread",
-                config.name,
-                frame_name,
-            )
-            break
-
-        # readinto fills the slot for the whole pipe wait, so readers must not
-        # match it until the frame is complete
-        frame_times[frame_index] = 0
+        # Long-lived snapshots can pin several slots. Prefer any free slot
+        # before replacing a pinned one, and never wait on a slow reader.
+        try:
+            first_index = frame_index
+            for _ in range(shm_frame_count):
+                frame_name = f"{config.name}_frame{frame_index}"
+                # Leave the most recent delivery readable through the next
+                # pipe wait, even if thumbnails pin every other slot.
+                if frame_index != last_queued_index and frame_manager.lock_slot(
+                    frame_name
+                ):
+                    break
+                frame_index = (frame_index + 1) % shm_frame_count
+            else:
+                frame_index = first_index
+                frame_name = f"{config.name}_frame{frame_index}"
+                frame_times[frame_index] = 0
+                frame_manager.lock_slot(frame_name, replace=True)
+        except OSError:
+            logger.exception("%s: Unable to reserve a frame buffer", config.name)
+            return
 
         try:
+            frame_times[frame_index] = 0
+            frame_buffer = frame_manager.write(frame_name)
+            if frame_buffer is None:
+                logger.error(
+                    "%s: Frame buffer %s is unavailable", config.name, frame_name
+                )
+                return
             if ffmpeg_process.stdout.readinto(frame_buffer) != frame_size:
                 raise EOFError("incomplete frame")
+            frame_times[frame_index] = current_frame.value
         except Exception:
-            # shutdown has been initiated
             if stop_event.is_set():
                 break
 
@@ -139,8 +155,9 @@ def capture_frames(
                 break
 
             continue
+        finally:
+            frame_manager.unlock_slot(frame_name)
 
-        frame_times[frame_index] = current_frame.value
         frame_rate.update()
 
         # don't lock the queue to check, just try since it should rarely be full
@@ -152,7 +169,8 @@ def capture_frames(
             skipped_eps.update()
             continue
 
-        frame_index = 0 if frame_index == shm_frame_count - 1 else frame_index + 1
+        last_queued_index = frame_index
+        frame_index = (frame_index + 1) % shm_frame_count
 
 
 @dataclass

@@ -1,15 +1,18 @@
 """Handle outputting birdseye frames via jsmpeg and go2rtc."""
 
+import fcntl
 import glob
 import logging
 import math
+import mmap
 import os
 import queue
 import subprocess as sp
+import tempfile
 import threading
 import time
-import traceback
-from dataclasses import dataclass
+import weakref
+from dataclasses import dataclass, field
 from multiprocessing.synchronize import Event as MpEvent
 from typing import Any
 
@@ -23,7 +26,7 @@ from frigate.const import BASE_DIR, BIRDSEYE_PIPE, INSTALL_DIR, UPDATE_BIRDSEYE_
 from frigate.output.ws_auth import ws_has_camera_access
 from frigate.review.types import SeverityEnum
 from frigate.util.image import (
-    SharedMemoryFrameManager,
+    PinnedFrame,
     copy_yuv_to_position,
     get_yuv_crop,
 )
@@ -32,6 +35,7 @@ logger = logging.getLogger(__name__)
 
 # Minimum seconds to hold the current camera before switching to a different one
 CAMERA_HOLD_SECONDS = 5
+BIRDSEYE_SHM = "/dev/shm/birdseye"
 
 
 @dataclass(frozen=True, slots=True)
@@ -198,13 +202,14 @@ class FFMpegConverter(threading.Thread):
         os.close(stdin)
         self.reading_birdseye = False
 
-    def __write(self, b: bytes) -> None:
+    def __write(self, b: memoryview) -> None:
         assert self.process.stdin is not None
         self.process.stdin.write(b)
 
         if self.bd_pipe:
             try:
-                os.write(self.bd_pipe, b)
+                while b:
+                    b = b[os.write(self.bd_pipe, b) :]
                 self.reading_birdseye = True
             except BrokenPipeError:
                 if self.reading_birdseye:
@@ -240,6 +245,7 @@ class FFMpegConverter(threading.Thread):
             try:
                 frame = self.input_queue.get(True, timeout=1)
                 self.__write(frame)
+                del frame
             except queue.Empty:
                 pass
 
@@ -282,6 +288,14 @@ class BroadcastThread(threading.Thread):
                 break
 
 
+@dataclass(slots=True)
+class _CanvasBuffer:
+    pixels: mmap.mmap
+    owner: weakref.ReferenceType[np.ndarray] | None = None
+    layout: list[Any] | None = None
+    tiles: dict[str, weakref.ReferenceType[np.ndarray]] = field(default_factory=dict)
+
+
 class BirdsEyeFrameManager:
     def __init__(
         self,
@@ -292,15 +306,20 @@ class BirdsEyeFrameManager:
         width, height = get_canvas_shape(config.birdseye.width, config.birdseye.height)
         self.frame_shape = (height, width)
         self.yuv_shape = (height * 3 // 2, width)
-        self.frame: np.ndarray = np.ndarray(self.yuv_shape, dtype=np.uint8)
+        # Restream settings take effect on restart. Stage complete frames on
+        # the same filesystem so publishing one is an atomic rename.
+        self.staging = (
+            tempfile.TemporaryDirectory(dir="/dev/shm")
+            if config.birdseye.restream
+            else None
+        )
+        self.buffers: list[_CanvasBuffer] = []
         self.canvas = Canvas(width, height, config.birdseye.layout.scaling_factor)
         self.stop_event = stop_event
         self.last_refresh_time: float = 0
 
         # initialize the frame as black and with the Frigate logo
-        self.blank_frame = np.zeros(self.yuv_shape, np.uint8)
-        self.blank_frame[:] = 128
-        self.blank_frame[0 : self.frame_shape[0], 0 : self.frame_shape[1]] = 16
+        self.logo: np.ndarray | None = None
 
         # find and copy the logo on the blank frame
         birdseye_logo = None
@@ -328,16 +347,12 @@ class BirdsEyeFrameManager:
             else:
                 # RGB or other format without alpha — convert to grayscale
                 transparent_layer = cv2.cvtColor(birdseye_logo, cv2.COLOR_BGR2GRAY)
-            y_offset = height // 2 - transparent_layer.shape[0] // 2
-            x_offset = width // 2 - transparent_layer.shape[1] // 2
-            self.blank_frame[
-                y_offset : y_offset + transparent_layer.shape[0],
-                x_offset : x_offset + transparent_layer.shape[1],
-            ] = transparent_layer
+            self.logo = transparent_layer
         else:
             logger.warning("Unable to read Frigate logo")
 
-        self.frame[:] = self.blank_frame
+        self.frame: np.ndarray
+        self.clear_frame()
 
         self.cameras: dict[str, Any] = {}
         for camera in self.config.cameras.keys():
@@ -350,6 +365,7 @@ class BirdsEyeFrameManager:
 
     def add_camera(self, cam: str) -> None:
         """Add a camera to self.cameras with the correct structure."""
+        self.remove_camera(cam)
         settings = self.config.cameras[cam]
         # precalculate the coordinates for all the channels
         y, u1, u2, v1, v2 = get_yuv_crop(
@@ -368,8 +384,8 @@ class BirdsEyeFrameManager:
             ],
             "last_active_frame": 0.0,
             "live_active": False,
-            "current_frame": 0.0,
-            "layout_frame": 0.0,
+            "current_frame": None,
+            "source_link": None,
             "channel_dims": {
                 "y": y,
                 "u1": u1,
@@ -382,7 +398,16 @@ class BirdsEyeFrameManager:
     def remove_camera(self, cam: str) -> None:
         """Remove a camera from self.cameras."""
         if cam in self.cameras:
+            self._release_source(cam)
             del self.cameras[cam]
+            self.canvas.aspect_cache.pop(cam, None)
+
+    def _release_source(self, camera: str) -> None:
+        state = self.cameras[camera]
+        if state["source_link"]:
+            os.unlink(state["source_link"])
+            state["source_link"] = None
+        state["current_frame"] = None
 
     def sort_cameras(self, cameras: set[str]) -> list[str]:
         """Sort cameras by birdseye order, falling back to name when tied."""
@@ -392,32 +417,103 @@ class BirdsEyeFrameManager:
         )
 
     def clear_frame(self) -> None:
-        logger.debug("Clearing the birdseye frame")
-        self.frame[:] = self.blank_frame
+        """Publish the idle background without changing any in-flight frames."""
+        self._render([])
 
-    def copy_to_position(
-        self,
-        position: Any,
-        camera: str | None = None,
-        frame: np.ndarray | None = None,
-    ) -> None:
-        if camera is None:
-            frame = None
-            channel_dims = None
+    def _acquire_canvas(self, target: str | None) -> _CanvasBuffer:
+        # A queued memoryview keeps the array alive. API readers in other
+        # processes hold shared locks. Once retired, a canvas cannot acquire
+        # new readers until it is published again.
+        for index, buffer in enumerate(self.buffers):
+            if buffer.owner is not None and buffer.owner() is not None:
+                continue
+            if target:
+                path = f"{target}-{index}"
+                with open(path, "rb") as slot:
+                    try:
+                        fcntl.flock(slot, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        continue
+                os.link(path, target)
+            return buffer
+
+        size = math.prod(self.yuv_shape)
+        if target:
+            with open(target, "x+b") as output:
+                os.posix_fallocate(output.fileno(), 0, size)
+                pixels = mmap.mmap(output.fileno(), size)
         else:
-            if frame is None:
-                logger.debug(f"Unable to copy frame {camera} to birdseye.")
+            pixels = mmap.mmap(-1, size, flags=mmap.MAP_PRIVATE)
+
+        # Retain two buffers for steady state. Extra buffers are freed when
+        # a slow encoder or snapshot reader catches up.
+        buffer = _CanvasBuffer(pixels)
+        if len(self.buffers) < 2:
+            if target:
+                os.link(target, f"{target}-{len(self.buffers)}")
+            self.buffers.append(buffer)
+        return buffer
+
+    def _render(self, layout: list[Any]) -> None:
+        # The queue and API may still be reading any previous canvas. Build
+        # the next one privately and only switch after every tile succeeds.
+        target = os.path.join(self.staging.name, "next") if self.staging else None
+        if target:
+            # A failed render or a rename between two links to the same inode
+            # can leave the staging name behind. Never truncate a linked frame.
+            if os.path.exists(target):
+                os.unlink(target)
+
+        if len(layout) == 1 and len(layout[0]) == 1:
+            camera, _ = layout[0][0]
+            source = self.cameras[camera]["current_frame"]
+            if source is not None and source.shape == self.yuv_shape:
+                if not target:
+                    self.frame = source
+                    return
+                os.link(self.cameras[camera]["source_link"], target)
+                os.replace(target, BIRDSEYE_SHM)
+                self.frame = source
                 return
 
-            channel_dims = self.cameras[camera]["channel_dims"]
+        buffer = self._acquire_canvas(target)
+        canvas: np.ndarray = np.ndarray(self.yuv_shape, np.uint8, buffer=buffer.pixels)
+        buffer.owner = weakref.ref(canvas)
+        if buffer.layout != layout:
+            buffer.tiles.clear()
+            height, width = self.frame_shape
+            canvas[:height] = 16
+            canvas[height:] = 128
+            if self.logo is not None:
+                h, w = self.logo.shape
+                y = height // 2 - h // 2
+                x = width // 2 - w // 2
+                canvas[y : y + h, x : x + w] = self.logo
 
-        copy_yuv_to_position(
-            self.frame,
-            [position[1], position[0]],
-            [position[3], position[2]],
-            frame,
-            channel_dims,
-        )
+        # A failed resize must invalidate the partial render. Only skip a
+        # tile if this particular buffer still contains the same pinned frame.
+        buffer.layout = None
+        for row in layout:
+            for camera, (x, y, w, h) in row:
+                state = self.cameras[camera]
+                frame = state["current_frame"]
+                previous = buffer.tiles.get(camera)
+                if frame is None or not frame.size:
+                    copy_yuv_to_position(canvas, (y, x), (h, w))
+                    buffer.tiles.pop(camera, None)
+                    continue
+                if previous is not None and previous() is frame:
+                    continue
+                copy_yuv_to_position(
+                    canvas, (y, x), (h, w), frame, state["channel_dims"]
+                )
+                buffer.tiles[camera] = weakref.ref(frame)
+        buffer.layout = layout
+
+        canvas.flags.writeable = False
+        if target:
+            os.replace(target, BIRDSEYE_SHM)
+        self.frame = canvas
 
     def camera_threshold_active(
         self,
@@ -461,7 +557,7 @@ class BirdsEyeFrameManager:
                 }
         return coordinates
 
-    def update_frame(self, frame: np.ndarray | None = None) -> tuple[bool, bool]:
+    def update_frame(self, frame_received: bool = False) -> tuple[bool, bool]:
         """
         Update birdseye, optionally with a new frame.
         Returns (frame_changed, layout_changed) to indicate if the frame or layout changed.
@@ -496,6 +592,7 @@ class BirdsEyeFrameManager:
 
             if (
                 len(self.active_cameras) == max_cameras
+                and self.active_cameras <= self.cameras.keys()
                 and len(active_cameras) >= max_cameras
                 and now - self.last_refresh_time < CAMERA_HOLD_SECONDS
             ):
@@ -553,7 +650,6 @@ class BirdsEyeFrameManager:
 
             if reset_layout:
                 logger.debug("Resetting Birdseye layout...")
-                self.clear_frame()
                 self.active_cameras = active_cameras
                 self.layout_camera_order = sorted_active_cameras
                 layout_changed = True  # Layout is changing due to reset
@@ -620,15 +716,8 @@ class BirdsEyeFrameManager:
                     self.camera_layout = layout_candidate or []
                 frame_changed = True
 
-            # Draw the layout
-            for row in self.camera_layout:
-                for position in row:
-                    src_frame = self.cameras[position[0]]["current_frame"]
-                    if src_frame is None or src_frame.size == 0:
-                        logger.debug(f"Skipping invalid frame for {position[0]}")
-                        continue
-                    self.copy_to_position(position[1], position[0], src_frame)
-            if frame is not None:  # Frame presence indicates a potential change
+            self._render(self.camera_layout)
+            if frame_received:
                 frame_changed = True
 
         return frame_changed, layout_changed
@@ -763,10 +852,10 @@ class BirdsEyeFrameManager:
         camera: str,
         activity: BirdseyeActivity,
         frame_time: float,
-        frame: np.ndarray,
+        frame: np.ndarray | None,
     ) -> tuple[bool, bool]:
         """
-        Update birdseye for a specific camera with new frame data.
+        Accept a pinned frame from capture, or None to clear an offline tile.
         Returns (frame_changed, layout_changed) to indicate if the frame or layout changed.
         """
         # don't process if camera was removed or birdseye is disabled
@@ -780,7 +869,7 @@ class BirdsEyeFrameManager:
         if camera_state is None:
             return False, False
 
-        # disabling birdseye is a little tricky
+        self._release_source(camera)
         if not camera_config.birdseye.enabled or not camera_config.enabled:
             # if we've rendered a frame (we have activity state) then clear it
             if camera_state["last_active_frame"] > 0 or camera_state["live_active"]:
@@ -790,8 +879,16 @@ class BirdsEyeFrameManager:
             else:
                 return False, False
         else:
-            # update the last active frame for the camera
-            camera_state["current_frame"] = frame.copy()
+            if self.staging and frame is not None and frame.shape == self.yuv_shape:
+                # Keep an independent name for fullscreen passthrough even if
+                # capture replaces this slot before the next layout change.
+                path = os.path.join(self.staging.name, f"source-{camera}")
+                # NumPy can use any buffer provider as its base.
+                backing: object = frame.base
+                if not isinstance(backing, PinnedFrame) or not backing.link(path):
+                    return False, False
+                camera_state["source_link"] = path
+            camera_state["current_frame"] = frame
             camera_state["current_frame_time"] = frame_time
             modes = camera_config.birdseye.modes
 
@@ -808,13 +905,13 @@ class BirdsEyeFrameManager:
             return False, False
 
         try:
-            frame_changed, layout_changed = self.update_frame(frame)
+            frame_changed, layout_changed = self.update_frame(frame_received=True)
         except Exception:
-            frame_changed, layout_changed = False, False
             self.active_cameras = set()
             self.camera_layout = []
             self.layout_camera_order = []
-            print(traceback.format_exc())
+            logger.exception("Unable to render Birdseye frame")
+            return False, False
 
         # if the frame was updated or the fps is too low, send frame
         if force_update or frame_changed or (now - self.last_output_time) > 1:
@@ -835,7 +932,7 @@ class Birdseye:
         canvas_width, canvas_height = get_canvas_shape(
             config.birdseye.width, config.birdseye.height
         )
-        self.input: queue.Queue[bytes] = queue.Queue(maxsize=10)
+        self.input: queue.Queue[memoryview] = queue.Queue(maxsize=10)
         self.converter = FFMpegConverter(
             config.ffmpeg,
             self.input,
@@ -855,7 +952,6 @@ class Birdseye:
             config,
         )
         self.birdseye_manager = BirdsEyeFrameManager(self.config, stop_event)
-        self.frame_manager = SharedMemoryFrameManager()
         self.stop_event = stop_event
         self.requestor = InterProcessRequestor()
         self.review_subscriber = ReviewDataSubscriber("")
@@ -865,23 +961,11 @@ class Birdseye:
             (1.0 / self.idle_fps) if self.idle_fps > 0 else None
         )
 
-        # restream changes need a restart, so the buffer exists only if it did at init
-        self.restream = config.birdseye.restream
-
-        if self.restream:
-            self.birdseye_buffer: Any = self.frame_manager.create(
-                "birdseye",
-                self.birdseye_manager.yuv_shape[0] * self.birdseye_manager.yuv_shape[1],
-            )
-
         self.converter.start()
         self.broadcaster.start()
 
     def __send_new_frame(self) -> None:
-        frame_bytes = self.birdseye_manager.frame.tobytes()
-
-        if self.restream:
-            self.birdseye_buffer[:] = frame_bytes
+        frame_bytes = self.birdseye_manager.frame.data.cast("B").toreadonly()
 
         try:
             self.input.put_nowait(frame_bytes)
@@ -925,7 +1009,7 @@ class Birdseye:
         current_tracked_objects: list[dict[str, Any]],
         motion_boxes: list[list[int]],
         frame_time: float,
-        frame: np.ndarray,
+        frame: np.ndarray | None,
     ) -> None:
         activity = BirdseyeActivity(
             has_object=any(

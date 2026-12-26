@@ -33,7 +33,7 @@ from frigate.output.birdseye import Birdseye
 from frigate.output.camera import JsmpegCamera
 from frigate.output.preview import PreviewRecorder
 from frigate.output.ws_auth import ws_has_camera_access
-from frigate.util.image import SharedMemoryFrameManager, get_blank_yuv_frame
+from frigate.util.image import SharedMemoryFrameManager
 from frigate.util.process import FrigateProcess
 
 logger = logging.getLogger(__name__)
@@ -62,25 +62,9 @@ def check_disabled_camera_update(
             # flag camera as offline when it is disabled
             previews[camera].flag_offline(now)
 
-        if offline_time > 1:
-            # last camera update was more than 1 second ago
-            # need to send empty data to birdseye because current
-            # frame is now out of date
-            cam_width = camera_config.detect.width
-            cam_height = camera_config.detect.height
-
-            if cam_width is None or cam_height is None:
-                raise ValueError(f"Camera {camera} detect dimensions not configured")
-
-            if birdseye and offline_time < 10:
-                # we only need to send blank frames to birdseye at the beginning of a camera being offline
-                birdseye.write_data(
-                    camera,
-                    [],
-                    [],
-                    now,
-                    get_blank_yuv_frame(cam_width, cam_height),
-                )
+        if birdseye and 1 < offline_time < 10:
+            # Clear the tile directly instead of allocating a full offline frame.
+            birdseye.write_data(camera, [], [], now, None)
 
     if not has_enabled_camera and birdseye:
         birdseye.all_cameras_disabled()
@@ -225,6 +209,8 @@ class OutputProcess(FrigateProcess):
 
             if CameraConfigUpdateEnum.remove in updates:
                 for camera in updates["remove"]:
+                    if birdseye is not None:
+                        birdseye.remove_camera(camera)
                     frame_manager.close_camera(camera)
 
             _result = detection_subscriber.check_for_update(timeout=1)
@@ -259,7 +245,7 @@ class OutputProcess(FrigateProcess):
             ):
                 continue
 
-            frame = frame_manager.get(
+            frame = frame_manager.get_pinned(
                 frame_name, self.config.cameras[camera].frame_shape_yuv, frame_time
             )
 

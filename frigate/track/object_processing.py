@@ -400,7 +400,7 @@ class TrackedObjectProcessor(threading.Thread):
             if self.birdseye_yuv_shape is None:
                 return None
 
-            return self.frame_manager.get("birdseye", self.birdseye_yuv_shape)
+            return self.frame_manager.get_pinned("birdseye", self.birdseye_yuv_shape)
 
         camera_state = self.get_camera_state(camera)
 
