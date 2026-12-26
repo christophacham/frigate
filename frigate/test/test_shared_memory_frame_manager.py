@@ -12,14 +12,20 @@ import unittest
 from multiprocessing import Event, Value
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
+from uuid import uuid4
 
 import numpy as np
 
 from frigate.embeddings.maintainer import EmbeddingMaintainer
 from frigate.events.types import EventStateEnum, EventTypeEnum
 from frigate.track.object_processing import TrackedObjectProcessor
-from frigate.util.image import SharedMemoryFrameManager
-from frigate.video.ffmpeg import capture_frames
+from frigate.util.image import (
+    FrameLedger,
+    FrameReader,
+    SharedMemoryFrameManager,
+    frame_ledger_size,
+)
+from frigate.video.ffmpeg import _FrameRing, capture_frames
 
 
 def _fake_shm(size: int) -> SimpleNamespace:
@@ -175,9 +181,36 @@ def _open_from(segments: dict[str, SimpleNamespace]):
 
 
 class TestSharedMemoryFrameManagerFrameTimes(unittest.TestCase):
+    def test_reader_progress_does_not_overwrite_frame_times(self) -> None:
+        manager = SharedMemoryFrameManager()
+        manager.shm_store.update(_segments(cam_frame_times=frame_ledger_size(5)))
+        ledger = manager.frame_ledger("cam")
+        ledger.times[:] = [10, 11, 12, 8, 9]
+        ledger.sequences[:] = [1, 2, 3, 4, 5]
+        manager.reading("cam_frame1", FrameReader.output, 11)
+        manager.reading("cam_frame3", FrameReader.review, 8)
+        manager.reading("cam_frame4", FrameReader.embeddings, 11)  # stale
+        self.assertEqual(manager.frame_times("cam").tolist(), [10, 11, 12, 8, 9])
+        self.assertEqual(manager.frame_ledger("cam").readers.tolist(), [2, 4, 0])
+
+    def test_progress_reopens_replaced_ledger(self) -> None:
+        manager = SharedMemoryFrameManager()
+        old = _fake_shm(frame_ledger_size(3))
+        old.unlinked = True
+        manager.shm_store["cam_frame_times"] = old
+        replacement = _fake_shm(frame_ledger_size(3))
+        ledger = FrameLedger.from_buffer(replacement.buf)
+        ledger.times[2] = 10
+        ledger.sequences[2] = 3
+        with patch(
+            "frigate.util.image.UntrackedSharedMemory", return_value=replacement
+        ):
+            manager.reading("cam_frame2", FrameReader.output, 10)
+        self.assertEqual(ledger.readers[FrameReader.output], 3)
+
     def test_frame_times_is_float64_view_over_ledger_segment(self) -> None:
         manager = SharedMemoryFrameManager()
-        segments = _segments(cam_frame_times=8 * 3)
+        segments = _segments(cam_frame_times=frame_ledger_size(3))
 
         with patch(
             "frigate.util.image.UntrackedSharedMemory",
@@ -202,7 +235,7 @@ class TestSharedMemoryFrameManagerFrameTimes(unittest.TestCase):
 
     def test_get_returns_frame_when_ledger_matches(self) -> None:
         manager = SharedMemoryFrameManager()
-        segments = _segments(cam_frame0=2_500, cam_frame_times=8 * 2)
+        segments = _segments(cam_frame0=2_500, cam_frame_times=frame_ledger_size(2))
         np.frombuffer(segments["cam_frame_times"].buf, dtype=np.float64)[0] = 100.25
 
         with patch(
@@ -216,7 +249,7 @@ class TestSharedMemoryFrameManagerFrameTimes(unittest.TestCase):
 
     def test_get_returns_none_when_slot_was_overwritten(self) -> None:
         manager = SharedMemoryFrameManager()
-        segments = _segments(cam_frame0=2_500, cam_frame_times=8 * 2)
+        segments = _segments(cam_frame0=2_500, cam_frame_times=frame_ledger_size(2))
         np.frombuffer(segments["cam_frame_times"].buf, dtype=np.float64)[0] = 200.0
 
         with (
@@ -235,7 +268,7 @@ class TestSharedMemoryFrameManagerFrameTimes(unittest.TestCase):
 
     def test_get_returns_none_when_slot_index_is_beyond_ledger(self) -> None:
         manager = SharedMemoryFrameManager()
-        segments = _segments(cam_frame5=2_500, cam_frame_times=8 * 2)
+        segments = _segments(cam_frame5=2_500, cam_frame_times=frame_ledger_size(2))
 
         with patch(
             "frigate.util.image.UntrackedSharedMemory",
@@ -251,11 +284,15 @@ class TestSharedMemoryFrameManagerFrameTimes(unittest.TestCase):
         sees a mismatch, which must drop every cached slot of that camera, not
         only the one being read, or later reads return the old pixels."""
         manager = SharedMemoryFrameManager()
-        stale = _segments(cam_frame0=2_500, cam_frame1=2_500, cam_frame_times=8 * 2)
+        stale = _segments(
+            cam_frame0=2_500, cam_frame1=2_500, cam_frame_times=frame_ledger_size(2)
+        )
         manager.shm_store.update(stale)
-        current = _segments(cam_frame0=2_500, cam_frame1=2_500, cam_frame_times=8 * 2)
+        current = _segments(
+            cam_frame0=2_500, cam_frame1=2_500, cam_frame_times=frame_ledger_size(2)
+        )
         current["cam_frame1"].buf[0] = 7
-        np.frombuffer(current["cam_frame_times"].buf, dtype=np.float64)[:] = (
+        np.frombuffer(current["cam_frame_times"].buf, dtype=np.float64)[:2] = (
             100.25,
             100.5,
         )
@@ -273,7 +310,9 @@ class TestSharedMemoryFrameManagerFrameTimes(unittest.TestCase):
 
     def test_get_keeps_cached_slots_when_only_lapped(self) -> None:
         manager = SharedMemoryFrameManager()
-        segments = _segments(cam_frame0=2_500, cam_frame1=2_500, cam_frame_times=8 * 2)
+        segments = _segments(
+            cam_frame0=2_500, cam_frame1=2_500, cam_frame_times=frame_ledger_size(2)
+        )
         manager.shm_store.update(segments)
         np.frombuffer(segments["cam_frame_times"].buf, dtype=np.float64)[0] = 200.0
 
@@ -317,6 +356,126 @@ class TestSharedMemoryFrameManagerFrameTimes(unittest.TestCase):
         self.assertNotIn("cam_frame_times", manager.shm_store)
 
 
+class TestFrameRing(unittest.TestCase):
+    def setUp(self):
+        self.camera = f"cam_{uuid4().hex}"
+        self.manager = SharedMemoryFrameManager()
+        self.addCleanup(self.manager.cleanup)
+        self.manager.create(f"{self.camera}_frame_times", frame_ledger_size(10))
+        self.ledger = self.manager.frame_ledger(self.camera)
+        self.ring = _FrameRing(self.manager, self.camera, self.ledger, 0)
+        for name in self.ring.names:
+            self.manager.create(name, 64)
+
+    def _deliver(self, stamp):
+        index = self.ring.take()
+        name = self.ring.names[index]
+        self.manager.write(name)[:] = bytes([stamp]) * 64
+        self.ring.stamp(index, stamp)
+        self.manager.unlock_slot(name)
+        self.ring.publish(index)
+        return index
+
+    def test_grows_for_slow_readers_then_reclaims_spares(self):
+        self.ledger.readers[:] = [5, 1, 5]
+        for stamp in range(1, 7):
+            self.assertEqual(self._deliver(stamp), stamp - 1)
+        self.ledger.readers[:] = [6, 6, 1]
+        self.assertEqual(self._deliver(7), 6)
+        for stamp in range(8, 25):
+            self.ledger.readers[:] = stamp - 1
+            self._deliver(stamp)
+        self.assertEqual(len(self.ring.pending), 5)
+        self.assertEqual(np.count_nonzero(self.ledger.times), 5)
+
+    def test_each_unstarted_reader_gets_full_capacity_then_fifo(self):
+        for reader in FrameReader:
+            with self.subTest(reader=reader):
+                self.ledger.times.fill(0)
+                self.ledger.sequences.fill(0)
+                self.ring = _FrameRing(self.manager, self.camera, self.ledger, 0)
+                for stamp in range(1, 21):
+                    self.ledger.readers[:] = stamp - 1
+                    self.ledger.readers[reader] = 0
+                    self.assertEqual(self._deliver(stamp), (stamp - 1) % 10)
+
+    def test_reconnect_after_backward_clock_step_keeps_unread_frames(self):
+        for stamp in (100, 101, 102, 90, 91):
+            self._deliver(stamp)
+        self.ledger.readers[:] = [5, 3, 5]
+        # Stop in the middle of refilling the first slot, then rebuild from SHM.
+        interrupted = self.ring.take()
+        self.ledger.times[interrupted] = 0
+        self.manager.unlock_slot(self.ring.names[interrupted])
+        self.ring = _FrameRing(
+            self.manager, self.camera, self.manager.frame_ledger(self.camera), 0
+        )
+        self._deliver(92)
+        self._deliver(93)
+        self.assertEqual(self.ledger.times[3:5].tolist(), [90, 91])
+        self.assertEqual(self.ledger.sequences.max(), 7)
+
+    def test_video_cannot_release_a_frame_with_outstanding_object_events(self):
+        self._deliver(1)
+        for _ in range(2):
+            self.manager.object_event(self.ring.names[0], 1, received=False)
+        self.manager.object_event(self.ring.names[0], 1, received=True)
+        for stamp in range(2, 9):
+            self.ledger.readers[:] = stamp - 1
+            self.assertNotEqual(self._deliver(stamp), 0)
+        self.assertEqual(self.ledger.times[0], 1)
+        self.manager.object_event(self.ring.names[0], 1, received=True)
+        self.assertEqual(self._deliver(9), 0)
+        self.manager.object_event(self.ring.names[0], 1, received=True)  # stale
+        self.assertEqual(self.ledger.events_read[0], 0)
+        self.assertEqual(self.ledger.events_sent[0], 0)
+
+    def test_first_embedding_read_survives_wrap_and_reclaim(self):
+        self._deliver(1)
+        name = self.ring.names[0]
+        self.manager.object_event(name, 1, received=False)
+        maintainer = EmbeddingMaintainer.__new__(EmbeddingMaintainer)
+        maintainer.frame_manager = SharedMemoryFrameManager()
+        self.addCleanup(maintainer.frame_manager.close_camera, self.camera)
+        maintainer.config = SimpleNamespace(
+            cameras={self.camera: SimpleNamespace(frame_shape_yuv=(8, 8))},
+            semantic_search=SimpleNamespace(enabled=False),
+        )
+        maintainer.event_subscriber = MagicMock()
+        maintainer.event_subscriber.check_for_update.return_value = (
+            EventTypeEnum.tracked_object,
+            EventStateEnum.start,
+            self.camera,
+            name,
+            {"id": "1"},
+            1,
+        )
+        processor = MagicMock()
+        maintainer.realtime_processors = [processor]
+        maintainer.post_processors = []
+
+        def slow_processor(_, pixels):
+            for stamp in range(2, 31):
+                self.ledger.readers[:] = stamp - 1
+                if stamp <= 13:
+                    self.ledger.readers[FrameReader.embeddings] = 0
+                self._deliver(stamp)
+            self.assertEqual(len(self.ring.pending), 5)
+            self.assertTrue(np.all(pixels == 1))
+
+        processor.process_frame.side_effect = slow_processor
+        maintainer._process_updates()
+        processor.process_frame.assert_called_once()
+
+    def test_dropped_event_expires_at_configured_capacity(self):
+        self._deliver(1)
+        self.manager.object_event(self.ring.names[0], 1, received=False)
+        for stamp in range(2, 11):
+            self.ledger.readers[:] = stamp - 1
+            self.assertNotEqual(self._deliver(stamp), 0)
+        self.assertEqual(self._deliver(11), 0)
+
+
 class TestCaptureFrames(unittest.TestCase):
     """capture_frames stamps the ledger and only advances the slot index
     once a frame has been handed to the queue."""
@@ -324,10 +483,11 @@ class TestCaptureFrames(unittest.TestCase):
     def _run(self, frames: list[bytes], put_results: list[Exception | None]):
         frame_size = 4
         slots = {f"cam_frame{i}": bytearray(frame_size) for i in range(3)}
-        times = np.zeros(3, dtype=np.float64)
+        ledger = FrameLedger.from_buffer(memoryview(bytearray(frame_ledger_size(3))))
+        times = ledger.times
         frame_manager = MagicMock()
         frame_manager.write.side_effect = lambda name: memoryview(slots[name])
-        frame_manager.frame_times.return_value = times
+        frame_manager.frame_ledger.return_value = ledger
 
         stop_event = Event()
         reads = iter(frames)
@@ -405,7 +565,7 @@ class TestTrackedObjectEventsCarryFrameTime(unittest.TestCase):
     differ from the object's own frame_time when it wasn't detected in that
     frame."""
 
-    def _callbacks(self) -> tuple[dict, MagicMock]:
+    def _callbacks(self) -> tuple[dict, TrackedObjectProcessor]:
         processor = TrackedObjectProcessor.__new__(TrackedObjectProcessor)
         processor.config = SimpleNamespace(cameras={"cam": SimpleNamespace(name="cam")})
         processor.event_sender = MagicMock()
@@ -424,10 +584,18 @@ class TestTrackedObjectEventsCarryFrameTime(unittest.TestCase):
             )
             processor.create_camera_state("cam")
 
-        return callbacks, processor.event_sender
+        return callbacks, processor
 
     def test_start_update_end_publish_frame_time(self) -> None:
-        callbacks, sender = self._callbacks()
+        callbacks, processor = self._callbacks()
+        sender = processor.event_sender
+
+        def check_registration(payload):
+            processor.frame_manager.object_event.assert_called_with(
+                payload[3], payload[5], received=False
+            )
+
+        sender.publish.side_effect = check_registration
         obj = MagicMock()
         obj.to_dict.return_value = {"id": "1", "frame_time": 10.0}
         obj.obj_data = {"frame_time": 10.0}
@@ -471,7 +639,12 @@ class TestEmbeddingsObjectUpdateVerifiesFrame(unittest.TestCase):
 
         maintainer._process_updates()
 
-        maintainer.frame_manager.get.assert_called_once_with("cam_frame4", (6, 4), 13.0)
+        maintainer.frame_manager.get_pinned.assert_called_once_with(
+            "cam_frame4", (6, 4), 13.0
+        )
+        maintainer.frame_manager.object_event.assert_called_once_with(
+            "cam_frame4", 13.0, received=True
+        )
         maintainer.frame_manager.close.assert_not_called()
 
 

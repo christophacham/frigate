@@ -14,7 +14,7 @@ import numpy as np
 from frigate.camera.state import CameraState
 from frigate.config import FrigateConfig
 from frigate.output.birdseye import Birdseye, BirdseyeActivity, BirdsEyeFrameManager
-from frigate.util.image import SharedMemoryFrameManager
+from frigate.util.image import SharedMemoryFrameManager, frame_ledger_size
 from frigate.video.ffmpeg import capture_frames
 
 
@@ -41,7 +41,7 @@ class TestFrameOwnership(unittest.TestCase):
         self.reader = SharedMemoryFrameManager()
         self.addCleanup(self.reader.close_camera, self.camera)
         self.names = [f"{self.camera}_frame{i}" for i in range(2)]
-        self.writer.create(f"{self.camera}_frame_times", 16)
+        self.writer.create(f"{self.camera}_frame_times", frame_ledger_size(2))
         self.times = self.writer.frame_times(self.camera)
         for i, name in enumerate(self.names):
             self.writer.create(name, self.shape[0] * self.shape[1])

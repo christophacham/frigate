@@ -29,6 +29,7 @@ from frigate.camera.maintainer import (
 from frigate.config import FrigateConfig
 from frigate.config.holder import ConfigHolder
 from frigate.const import REPLAY_CAMERA_PREFIX
+from frigate.util.image import frame_ledger_size
 
 
 def _build_config(
@@ -921,7 +922,7 @@ class TestCameraSelfHealing(unittest.TestCase):
             f"cam_a_frame{i}": SimpleNamespace(size=frame_size) for i in range(3)
         }
         maintainer.frame_manager.shm_store["cam_a_frame_times"] = SimpleNamespace(
-            size=3 * 8
+            size=frame_ledger_size(3)
         )
 
         maintainer._ensure_camera_frame_slots(
@@ -954,7 +955,7 @@ class TestRealSubprocessSelfHealing(unittest.TestCase):
             for i in range(2)
         }
         maintainer.frame_manager.shm_store["cam_flaky_frame_times"] = SimpleNamespace(
-            size=2 * 8
+            size=frame_ledger_size(2)
         )
         maintainer.shm_count = 2
         maintainer.camera_shm_counts = {"cam_flaky": 2, "cam_healthy": 2}
@@ -1084,7 +1085,7 @@ class TestRealSubprocessSelfHealing(unittest.TestCase):
             for i in range(2)
         }
         maintainer.frame_manager.shm_store["cam_leaking_frame_times"] = SimpleNamespace(
-            size=2 * 8
+            size=frame_ledger_size(2)
         )
         maintainer.shm_count = 2
         maintainer.camera_shm_counts = {"cam_leaking": 2, "cam_healthy": 2}

@@ -133,7 +133,7 @@ class TestProcessFrameUpdatesCustomStateGating(unittest.TestCase):
 
         maintainer._process_frame_updates()
 
-        maintainer.frame_manager.get.assert_not_called()
+        maintainer.frame_manager.get_pinned.assert_not_called()
 
     def test_skips_when_state_model_targets_other_camera(self):
         """Frames from cameras not in state_config.cameras are skipped."""
@@ -144,7 +144,7 @@ class TestProcessFrameUpdatesCustomStateGating(unittest.TestCase):
 
         maintainer._process_frame_updates()
 
-        maintainer.frame_manager.get.assert_not_called()
+        maintainer.frame_manager.get_pinned.assert_not_called()
 
     def test_skips_when_state_model_for_camera_is_disabled(self):
         """Disabled state models do not trigger shared-memory frame reads."""
@@ -155,7 +155,7 @@ class TestProcessFrameUpdatesCustomStateGating(unittest.TestCase):
 
         maintainer._process_frame_updates()
 
-        maintainer.frame_manager.get.assert_not_called()
+        maintainer.frame_manager.get_pinned.assert_not_called()
 
     def test_processes_when_enabled_state_model_targets_camera(self):
         """Enabled state models for the camera fetch the frame and run."""
@@ -164,13 +164,13 @@ class TestProcessFrameUpdatesCustomStateGating(unittest.TestCase):
         state_model.state_config.cameras = {"front": MagicMock()}
         maintainer = self._make_maintainer({"gate": state_model})
         yuv_frame = MagicMock()
-        maintainer.frame_manager.get.return_value = yuv_frame
+        maintainer.frame_manager.get_pinned.return_value = yuv_frame
         processor = MagicMock(spec=CustomStateClassificationProcessor)
         maintainer.realtime_processors = [processor]
 
         maintainer._process_frame_updates()
 
-        maintainer.frame_manager.get.assert_called_once_with(
+        maintainer.frame_manager.get_pinned.assert_called_once_with(
             "front_frame_0", (1080, 1920), 123.0
         )
         processor.process_frame.assert_called_once_with(

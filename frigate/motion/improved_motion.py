@@ -326,17 +326,18 @@ class ImprovedMotionDetector(MotionDetector):
 
     def update_mask(self) -> None:
         """Rebuild the motion mask and reset the background."""
-        resized_mask = cv2.resize(
-            self.config.rasterized_mask,
-            dsize=(self.motion_frame_size[1], self.motion_frame_size[0]),
-            interpolation=cv2.INTER_AREA,
-        )
-        # Only fully masked pixels are excluded after area interpolation.
-        self.mask = (
-            cv2.threshold(resized_mask, 0, 255, cv2.THRESH_BINARY)[1]
-            if resized_mask.min() == 0
-            else None
-        )
+        mask = self.config.rasterized_mask
+        self.mask = None
+        # Avoid expanding the broadcast all-white default to camera resolution.
+        if mask.strides != (0, 0) or not mask[0, 0]:
+            resized_mask = cv2.resize(
+                mask,
+                dsize=(self.motion_frame_size[1], self.motion_frame_size[0]),
+                interpolation=cv2.INTER_AREA,
+            )
+            # Only fully masked pixels are excluded after area interpolation.
+            if resized_mask.min() == 0:
+                self.mask = cv2.threshold(resized_mask, 0, 255, cv2.THRESH_BINARY)[1]
 
         # Reset motion detection state when mask changes
         # so motion detection can quickly recalibrate with the new mask

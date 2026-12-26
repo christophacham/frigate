@@ -1,5 +1,6 @@
 """Tests for mask coordinate normalization and rasterization."""
 
+import pickle
 import unittest
 from itertools import product
 
@@ -9,6 +10,27 @@ from frigate.config.config import RuntimeFilterConfig, RuntimeMotionConfig
 
 
 class TestMaskCoordinates(unittest.TestCase):
+    def test_worker_payload_excludes_cached_pixels(self):
+        for config_type in (RuntimeMotionConfig, RuntimeFilterConfig):
+            with self.subTest(config_type=config_type):
+                config = config_type(
+                    frame_shape=(720, 1280),
+                    mask={"corner": {"coordinates": "0,0,0.5,0,0.5,0.5"}},
+                )
+                expected = config.rasterized_mask
+                payload = pickle.dumps(config)
+                self.assertLess(len(payload), expected.nbytes // 100)
+                restored = pickle.loads(payload)
+                self.assertTrue(np.array_equal(restored.rasterized_mask, expected))
+                self.assertIs(restored.rasterized_mask, restored.rasterized_mask)
+
+    def test_empty_motion_mask_uses_one_pixel(self):
+        mask = pickle.loads(pickle.dumps(RuntimeMotionConfig(frame_shape=(720, 1280))))
+        self.assertEqual(mask.rasterized_mask.shape, (720, 1280))
+        self.assertEqual(mask.rasterized_mask.strides, (0, 0))
+        self.assertEqual(mask.rasterized_mask[719, 1279], 255)
+        self.assertIsNone(RuntimeFilterConfig().rasterized_mask)
+
     def test_relative_coordinate_precision(self):
         cases = (
             ("0.000,0.000,{edge},0.000,{edge},0.400,0.000,0.400", slice(0, 41)),

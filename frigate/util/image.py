@@ -12,6 +12,8 @@ import tempfile
 import threading
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
+from dataclasses import dataclass
+from enum import IntEnum
 from multiprocessing import resource_tracker as _mprt
 from multiprocessing import shared_memory as _mpshm
 from string import printable
@@ -974,6 +976,44 @@ def clipped(obj, frame_shape):
         return False
 
 
+class FrameReader(IntEnum):
+    """Ordered video subscribers, each with one writer in the camera ledger."""
+
+    output = 0
+    review = 1
+    embeddings = 2
+
+
+_SLOT_COLUMNS = 4  # timestamp, capture sequence, events sent, events received
+
+
+def frame_ledger_size(slots: int) -> int:
+    """Size the shared ledger for capture, video readers and object events."""
+    return (max(1, slots) * _SLOT_COLUMNS + len(FrameReader)) * 8
+
+
+@dataclass
+class FrameLedger:
+    """Views into one camera's shared memory, with timestamps first for get_pinned."""
+
+    times: np.ndarray
+    sequences: np.ndarray
+    events_sent: np.ndarray
+    events_read: np.ndarray
+    readers: np.ndarray
+
+    @classmethod
+    def from_buffer(cls, buf: memoryview) -> "FrameLedger":
+        """Map the per-slot columns and the three video reader cursors."""
+        words = np.ndarray((len(buf) // 8,), dtype=np.uint64, buffer=buf)
+        times, sequences, sent, read = words[: -len(FrameReader)].reshape(
+            _SLOT_COLUMNS, -1
+        )
+        return cls(
+            times.view(np.float64), sequences, sent, read, words[-len(FrameReader) :]
+        )
+
+
 class FrameManager(ABC):
     @abstractmethod
     def create(self, name: str, size: int) -> AnyStr:
@@ -1000,7 +1040,8 @@ class FrameManager(ABC):
         pass
 
     @abstractmethod
-    def frame_times(self, camera: str) -> np.ndarray | None:
+    def frame_ledger(self, camera: str) -> FrameLedger | None:
+        """Return the camera's shared frame metadata."""
         pass
 
     @abstractmethod
@@ -1119,14 +1160,73 @@ class SharedMemoryFrameManager(FrameManager):
             logger.info(f"the file {name} not found")
             return None
 
+    def frame_ledger(self, camera: str) -> FrameLedger | None:
+        """Map the capture ledger without copying any frame data."""
+        buf = self.write(f"{camera}_frame_times")
+        if (
+            buf is None
+            or len(buf) < frame_ledger_size(1)
+            or (len(buf) - frame_ledger_size(1)) % (_SLOT_COLUMNS * 8)
+        ):
+            return None
+        return FrameLedger.from_buffer(buf)
+
     def frame_times(self, camera: str) -> np.ndarray | None:
         """Per-slot write times for a camera's frame ring, stamped by capture."""
-        buf = self.write(f"{camera}_frame_times")
+        ledger = self.frame_ledger(camera)
+        return None if ledger is None else ledger.times
 
-        if buf is None:
+    def _frame_slot(
+        self, name: str, stamp: float
+    ) -> tuple[FrameLedger, int, int] | None:
+        if not name or not stamp:
             return None
+        camera, _, suffix = name.rpartition("_frame")
+        if not suffix.isdigit():
+            return None
+        index = int(suffix)
+        ledger = self.frame_ledger(camera)
+        if ledger is None:
+            return None
+        # A pinned read opens the current inode directly, so it cannot refresh
+        # this manager's ledger cache after a same-name camera recreation.
+        if index >= len(ledger.times) or ledger.times[index] != stamp:
+            key = f"{camera}_frame_times"
+            try:
+                if not self.shm_store[key].unlinked:
+                    return None
+            except FileNotFoundError:
+                return None
+            self.close(key)
+            ledger = self.frame_ledger(camera)
+            if ledger is None or index >= len(ledger.times):
+                return None
 
-        return np.ndarray((len(buf) // 8,), dtype=np.float64, buffer=buf)
+        # Sample the sequence before validating the timestamp. If capture has
+        # lapped us, never acknowledge the new occupant of an old slot.
+        sequence = int(ledger.sequences[index])
+        if ledger.times[index] != stamp:
+            return None
+        return ledger, index, sequence
+
+    def reading(self, name: str, reader: FrameReader, frame_time: float) -> None:
+        """Release earlier frames on this camera's ordered video feed."""
+        slot = self._frame_slot(name, frame_time)
+        if slot is not None:
+            ledger, _, sequence = slot
+            ledger.readers[reader] = sequence
+
+    def object_event(self, name: str, frame_time: float, *, received: bool) -> None:
+        """Count tracked-object messages separately from ordered video updates.
+
+        Each counter has one writer. The object processor registers each event
+        before publishing it, so video can overtake events on the other socket.
+        """
+        slot = self._frame_slot(name, frame_time)
+        if slot is not None:
+            ledger, index, _ = slot
+            counts = ledger.events_read if received else ledger.events_sent
+            counts[index] += 1
 
     def lock_slot(self, name: str, *, replace: bool = False) -> bool:
         """Skip pinned slots. If the entire ring is pinned, replace one inode."""
@@ -1167,7 +1267,7 @@ class SharedMemoryFrameManager(FrameManager):
         flock for as long as any ndarray view exists. Closing or recreating a
         camera cannot unmap a frame still in use by another thread.
         """
-        if "/" in name:
+        if not name or "/" in name:
             return None
         try:
             path = f"/dev/shm/{name}"

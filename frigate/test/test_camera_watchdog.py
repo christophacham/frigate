@@ -539,7 +539,7 @@ class TestCameraWatchdogResilienceAndCleanup(unittest.TestCase):
         from frigate.video.ffmpeg import _FrameTimestamp, capture_frames
 
         frame_manager = MagicMock()
-        frame_manager.frame_times.return_value = None
+        frame_manager.frame_ledger.return_value = None
         stop_event = MagicMock()
         stop_event.is_set.return_value = False
         config = build_watchdog().config

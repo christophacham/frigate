@@ -28,7 +28,11 @@ from frigate.models import Regions
 from frigate.notices import raise_notice, resolve_notice
 from frigate.object_detection.util import create_detection_input_shm
 from frigate.util.builtin import empty_and_close_queue
-from frigate.util.image import SharedMemoryFrameManager, UntrackedSharedMemory
+from frigate.util.image import (
+    SharedMemoryFrameManager,
+    UntrackedSharedMemory,
+    frame_ledger_size,
+)
 from frigate.util.object import get_camera_regions_grid
 from frigate.util.services import calculate_shm_requirements
 from frigate.video import CameraCapture, CameraTracker
@@ -395,7 +399,7 @@ class CameraMaintainer(threading.Thread):
             self.frame_manager.create(slot_name, frame_size)
 
         ledger_name = f"{config.name}_frame_times"
-        ledger_size = max(count, 1) * 8
+        ledger_size = frame_ledger_size(count)
         existing_ledger = self.frame_manager.shm_store.get(ledger_name)
         if (
             reset_ledger
@@ -687,7 +691,7 @@ class CameraMaintainer(threading.Thread):
     ) -> float:
         count = self.camera_shm_counts.get(camera, self.shm_count)
         frame_size = camera_config.frame_shape_yuv[0] * camera_config.frame_shape_yuv[1]
-        ring_bytes = count * frame_size + max(count, 1) * 8
+        ring_bytes = count * frame_size + frame_ledger_size(count)
         extra = TRACKER_EXTRA_SHM_MB if role == "tracker" else 0.0
         return ring_bytes / (1024.0 * 1024.0) + extra
 

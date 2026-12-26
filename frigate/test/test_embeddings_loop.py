@@ -20,6 +20,7 @@ from frigate.comms.embeddings_updater import EmbeddingsRequestor, EmbeddingsResp
 from frigate.comms.events_updater import EventUpdatePublisher, EventUpdateSubscriber
 from frigate.comms.zmq_proxy import ZmqProxy
 from frigate.embeddings.maintainer import EmbeddingMaintainer
+from frigate.util.image import FrameReader, SharedMemoryFrameManager, frame_ledger_size
 
 # how long the loop waits for a request when it has nothing else to do
 IDLE_WAIT = 0.01
@@ -156,6 +157,29 @@ class TestEmbeddingsLoop(unittest.TestCase):
             ("tracked_object", "update", "cam", "f", {"id": "1"}, 1.0),
         )
         self._assert_no_wait_per_message()
+
+    def test_busy_camera_events_do_not_stall_other_video_readers(self) -> None:
+        self.addCleanup(self.maintainer.event_subscriber.stop)
+        self.addCleanup(self.maintainer.detection_subscriber.stop)
+        self.addCleanup(self.maintainer.embeddings_responder.stop)
+        self._queue(
+            EventUpdatePublisher(),
+            self.maintainer.event_subscriber,
+            ("tracked_object", "update", "busy", "busy_frame0", {"id": "1"}, 1.0),
+        )
+        self._queue_frames()
+        self.maintainer.config.cameras = {"cam": SimpleNamespace(type="generic")}
+        self.maintainer.config.classification = SimpleNamespace(custom={})
+        manager = self.maintainer.frame_manager = SharedMemoryFrameManager()
+        manager.shm_store["cam_frame_times"] = SimpleNamespace(
+            buf=bytearray(frame_ledger_size(10))
+        )
+        ledger = manager.frame_ledger("cam")
+        ledger.times[0] = 1.0
+        ledger.sequences[0] = 42
+        self.maintainer._process_frame_updates()
+        self.assertTrue(self.maintainer.event_subscriber.socket.poll(0))
+        self.assertEqual(ledger.readers[FrameReader.embeddings], 42)
 
     def test_requests_are_answered_while_updates_are_queued(self) -> None:
         def slow_update(_: str) -> None:
