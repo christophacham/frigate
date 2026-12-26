@@ -1,12 +1,18 @@
 """Utilities for creating and manipulating image frames."""
 
 import datetime
+import fcntl
 import logging
+import math
+import mmap
 import os
+import struct
 import subprocess as sp
+import tempfile
 import threading
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
+from dataclasses import dataclass
 from enum import IntEnum
 from multiprocessing import resource_tracker as _mprt
 from multiprocessing import shared_memory as _mpshm
@@ -838,67 +844,21 @@ def copy_yuv_to_position(
         uv_y_offset = y_y_offset // 4
         uv_x_offset = y_x_offset // 2
 
-        # resize/copy y channel
-        destination_frame[
-            y[1] + y_y_offset : y[1] + y_y_offset + y_resize_height,
-            y[0] + y_x_offset : y[0] + y_x_offset + y_resize_width,
-        ] = cv2.resize(
-            source_frame[
-                source_channel_dim["y"][1] : source_channel_dim["y"][3],
-                source_channel_dim["y"][0] : source_channel_dim["y"][2],
-            ],
-            dsize=(y_resize_width, y_resize_height),
-            interpolation=interpolation,
-        )
-
-        # resize/copy u1
-        destination_frame[
-            u1[1] + uv_y_offset : u1[1] + uv_y_offset + uv_resize_height,
-            u1[0] + uv_x_offset : u1[0] + uv_x_offset + uv_resize_width,
-        ] = cv2.resize(
-            source_frame[
-                source_channel_dim["u1"][1] : source_channel_dim["u1"][3],
-                source_channel_dim["u1"][0] : source_channel_dim["u1"][2],
-            ],
-            dsize=(uv_resize_width, uv_resize_height),
-            interpolation=interpolation,
-        )
-        # resize/copy u2
-        destination_frame[
-            u2[1] + uv_y_offset : u2[1] + uv_y_offset + uv_resize_height,
-            u2[0] + uv_x_offset : u2[0] + uv_x_offset + uv_resize_width,
-        ] = cv2.resize(
-            source_frame[
-                source_channel_dim["u2"][1] : source_channel_dim["u2"][3],
-                source_channel_dim["u2"][0] : source_channel_dim["u2"][2],
-            ],
-            dsize=(uv_resize_width, uv_resize_height),
-            interpolation=interpolation,
-        )
-        # resize/copy v1
-        destination_frame[
-            v1[1] + uv_y_offset : v1[1] + uv_y_offset + uv_resize_height,
-            v1[0] + uv_x_offset : v1[0] + uv_x_offset + uv_resize_width,
-        ] = cv2.resize(
-            source_frame[
-                source_channel_dim["v1"][1] : source_channel_dim["v1"][3],
-                source_channel_dim["v1"][0] : source_channel_dim["v1"][2],
-            ],
-            dsize=(uv_resize_width, uv_resize_height),
-            interpolation=interpolation,
-        )
-        # resize/copy v2
-        destination_frame[
-            v2[1] + uv_y_offset : v2[1] + uv_y_offset + uv_resize_height,
-            v2[0] + uv_x_offset : v2[0] + uv_x_offset + uv_resize_width,
-        ] = cv2.resize(
-            source_frame[
-                source_channel_dim["v2"][1] : source_channel_dim["v2"][3],
-                source_channel_dim["v2"][0] : source_channel_dim["v2"][2],
-            ],
-            dsize=(uv_resize_width, uv_resize_height),
-            interpolation=interpolation,
-        )
+        # Let OpenCV write into the canvas, including strided tile views.
+        for channel, dest in zip(("y", "u1", "u2", "v1", "v2"), (y, u1, u2, v1, v2)):
+            if channel == "y":
+                width, height = y_resize_width, y_resize_height
+                x, top = dest[0] + y_x_offset, dest[1] + y_y_offset
+            else:
+                width, height = uv_resize_width, uv_resize_height
+                x, top = dest[0] + uv_x_offset, dest[1] + uv_y_offset
+            x1, y1, x2, y2 = source_channel_dim[channel]
+            cv2.resize(
+                source_frame[y1:y2, x1:x2],
+                dsize=(width, height),
+                dst=destination_frame[top : top + height, x : x + width],
+                interpolation=interpolation,
+            )
 
 
 def get_blank_yuv_frame(width: int, height: int) -> np.ndarray:
@@ -1024,9 +984,34 @@ class FrameReader(IntEnum):
     embeddings = 2
 
 
+_SLOT_COLUMNS = 4  # timestamp, capture sequence, events sent, events received
+
+
 def frame_ledger_size(slots: int) -> int:
-    """Reserve a timestamp per frame and a cursor per subscriber."""
-    return (max(1, slots) + len(FrameReader)) * 8
+    """Size the shared ledger for capture, video readers and object events."""
+    return (max(1, slots) * _SLOT_COLUMNS + len(FrameReader)) * 8
+
+
+@dataclass
+class FrameLedger:
+    """Views into one camera's shared memory, with timestamps first for get_pinned."""
+
+    times: np.ndarray
+    sequences: np.ndarray
+    events_sent: np.ndarray
+    events_read: np.ndarray
+    readers: np.ndarray
+
+    @classmethod
+    def from_buffer(cls, buf: memoryview) -> "FrameLedger":
+        """Map the per-slot columns and the three video reader cursors."""
+        words = np.ndarray((len(buf) // 8,), dtype=np.uint64, buffer=buf)
+        times, sequences, sent, read = words[: -len(FrameReader)].reshape(
+            _SLOT_COLUMNS, -1
+        )
+        return cls(
+            times.view(np.float64), sequences, sent, read, words[-len(FrameReader) :]
+        )
 
 
 class FrameManager(ABC):
@@ -1045,11 +1030,18 @@ class FrameManager(ABC):
         pass
 
     @abstractmethod
-    def frame_times(self, camera: str) -> np.ndarray | None:
+    def lock_slot(self, name: str, *, replace: bool = False) -> bool:
+        """Reserve a capture slot for writing."""
         pass
 
     @abstractmethod
-    def frame_readers(self, camera: str) -> np.ndarray | None:
+    def unlock_slot(self, name: str) -> None:
+        """Release a capture slot after stamping its timestamp."""
+        pass
+
+    @abstractmethod
+    def frame_ledger(self, camera: str) -> FrameLedger | None:
+        """Return the camera's shared frame metadata."""
         pass
 
     @abstractmethod
@@ -1106,11 +1098,37 @@ class UntrackedSharedMemory(_mpshm.SharedMemory):
     def __tmp_register(*args, **kwargs) -> None:
         return
 
+    @property
+    def unlinked(self) -> bool:
+        """Whether a pinned slot has been replaced under the same name."""
+        # Birdseye may still have a hard link to a retired camera slot.
+        return not os.path.samestat(
+            os.fstat(self._fd), os.stat(f"/dev/shm/{self.name}")
+        )
+
     def unlink(self) -> None:
         if _mpshm._USE_POSIX and self._name:
             _mpshm._posixshmem.shm_unlink(self._name)
             if self._track:
                 _mprt.unregister(self._name, "shared_memory")
+
+
+class PinnedFrame(mmap.mmap):
+    """Read-only mapping that can also be published as the Birdseye canvas."""
+
+    path: str
+    inode: int
+
+    def link(self, target: str) -> bool:
+        """Link this exact frame, rejecting a replacement under the old name."""
+        try:
+            os.link(self.path, target)
+        except FileNotFoundError:
+            return False
+        if os.stat(target).st_ino != self.inode:
+            os.unlink(target)
+            return False
+        return True
 
 
 class SharedMemoryFrameManager(FrameManager):
@@ -1142,29 +1160,140 @@ class SharedMemoryFrameManager(FrameManager):
             logger.info(f"the file {name} not found")
             return None
 
-    def _ledger(self, camera: str) -> np.ndarray | None:
+    def frame_ledger(self, camera: str) -> FrameLedger | None:
+        """Map the capture ledger without copying any frame data."""
         buf = self.write(f"{camera}_frame_times")
-
-        if buf is None or len(buf) < frame_ledger_size(1):
+        if (
+            buf is None
+            or len(buf) < frame_ledger_size(1)
+            or (len(buf) - frame_ledger_size(1)) % (_SLOT_COLUMNS * 8)
+        ):
             return None
-
-        return np.ndarray((len(buf) // 8,), dtype=np.float64, buffer=buf)
+        return FrameLedger.from_buffer(buf)
 
     def frame_times(self, camera: str) -> np.ndarray | None:
         """Per-slot write times for a camera's frame ring, stamped by capture."""
-        ledger = self._ledger(camera)
-        return None if ledger is None else ledger[: -len(FrameReader)]
+        ledger = self.frame_ledger(camera)
+        return None if ledger is None else ledger.times
 
-    def frame_readers(self, camera: str) -> np.ndarray | None:
-        """Return the video subscriber cursors at the end of the ledger."""
-        ledger = self._ledger(camera)
-        return None if ledger is None else ledger[-len(FrameReader) :]
+    def _frame_slot(
+        self, name: str, stamp: float
+    ) -> tuple[FrameLedger, int, int] | None:
+        if not name or not stamp:
+            return None
+        camera, _, suffix = name.rpartition("_frame")
+        if not suffix.isdigit():
+            return None
+        index = int(suffix)
+        ledger = self.frame_ledger(camera)
+        if ledger is None:
+            return None
+        # A pinned read opens the current inode directly, so it cannot refresh
+        # this manager's ledger cache after a same-name camera recreation.
+        if index >= len(ledger.times) or ledger.times[index] != stamp:
+            key = f"{camera}_frame_times"
+            try:
+                if not self.shm_store[key].unlinked:
+                    return None
+            except FileNotFoundError:
+                return None
+            self.close(key)
+            ledger = self.frame_ledger(camera)
+            if ledger is None or index >= len(ledger.times):
+                return None
 
-    def reading(self, camera: str, reader: FrameReader, frame_time: float) -> None:
-        """Release frames preceding this one on the subscriber's ordered feed."""
-        readers = self.frame_readers(camera)
-        if readers is not None:
-            readers[reader] = frame_time
+        # Sample the sequence before validating the timestamp. If capture has
+        # lapped us, never acknowledge the new occupant of an old slot.
+        sequence = int(ledger.sequences[index])
+        if ledger.times[index] != stamp:
+            return None
+        return ledger, index, sequence
+
+    def reading(self, name: str, reader: FrameReader, frame_time: float) -> None:
+        """Release earlier frames on this camera's ordered video feed."""
+        slot = self._frame_slot(name, frame_time)
+        if slot is not None:
+            ledger, _, sequence = slot
+            ledger.readers[reader] = sequence
+
+    def object_event(self, name: str, frame_time: float, *, received: bool) -> None:
+        """Count tracked-object messages separately from ordered video updates.
+
+        Each counter has one writer. The object processor registers each event
+        before publishing it, so video can overtake events on the other socket.
+        """
+        slot = self._frame_slot(name, frame_time)
+        if slot is not None:
+            ledger, index, _ = slot
+            counts = ledger.events_read if received else ledger.events_sent
+            counts[index] += 1
+
+    def lock_slot(self, name: str, *, replace: bool = False) -> bool:
+        """Skip pinned slots. If the entire ring is pinned, replace one inode."""
+        if name not in self.shm_store:
+            self.shm_store[name] = UntrackedSharedMemory(name=name)
+        shm = self.shm_store[name]
+        try:
+            fcntl.flock(shm._fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            if not replace:
+                return False
+            # Even a one-slot ring must keep capturing. Existing mappings keep
+            # their pixels until the last reader releases them.
+            with tempfile.NamedTemporaryFile(
+                dir="/dev/shm", delete=False
+            ) as replacement:
+                try:
+                    os.posix_fallocate(replacement.fileno(), 0, shm.size)
+                    os.replace(replacement.name, f"/dev/shm/{name}")
+                except OSError:
+                    os.unlink(replacement.name)
+                    raise
+            self.close(name)
+            self.shm_store[name] = UntrackedSharedMemory(name=name)
+            fcntl.flock(self.shm_store[name]._fd, fcntl.LOCK_EX)
+        return True
+
+    def unlock_slot(self, name: str) -> None:
+        """Publish the completed slot to readers."""
+        fcntl.flock(self.shm_store[name]._fd, fcntl.LOCK_UN)
+
+    def get_pinned(
+        self, name: str, shape: tuple[int, ...], frame_time: float | None = None
+    ) -> np.ndarray | None:
+        """Retain a read-only frame independently of this manager's cache.
+
+        On Linux the mmap retains the open file description and its shared
+        flock for as long as any ndarray view exists. Closing or recreating a
+        camera cannot unmap a frame still in use by another thread.
+        """
+        if not name or "/" in name:
+            return None
+        try:
+            path = f"/dev/shm/{name}"
+            with open(path, "rb") as slot:
+                fcntl.flock(slot, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                if frame_time is not None:
+                    camera, _, index = name.rpartition("_frame")
+                    if not index.isdigit() or frame_time == 0:
+                        return None
+                    # Check the current ledger *after* locking the slot. Cached
+                    # ledgers can outlive a same-size camera recreation.
+                    with open(f"/dev/shm/{camera}_frame_times", "rb") as ledger:
+                        stamp = os.pread(ledger.fileno(), 8, int(index) * 8)
+                    if stamp != struct.pack("d", frame_time):
+                        return None
+                info = os.fstat(slot.fileno())
+                if info.st_size != math.prod(shape) or not os.path.samestat(
+                    info, os.stat(path)
+                ):
+                    return None
+                pixels = PinnedFrame(slot.fileno(), 0, access=mmap.ACCESS_READ)
+                pixels.path = path
+                pixels.inode = info.st_ino
+                return np.ndarray(shape, dtype=np.uint8, buffer=pixels)
+        except (FileNotFoundError, BlockingIOError):
+            return None
 
     def _holds(self, name: str, frame_time: float) -> bool:
         camera, _, index = name.rpartition("_frame")
@@ -1183,7 +1312,7 @@ class SharedMemoryFrameManager(FrameManager):
 
         The array points into shared memory, so it is only valid until the next
         close(), delete(), or get() of the same name, and capture overwrites its
-        pixels once the ring wraps back to this slot. Copy it to keep it longer.
+        pixels once the ring wraps back to this slot. Use get_pinned to retain it.
 
         Args:
             name: Slot name, such as front_door_frame3
@@ -1210,7 +1339,7 @@ class SharedMemoryFrameManager(FrameManager):
         try:
             required = int(np.prod(shape))
             shm = self.shm_store.get(name)
-            if shm is not None and shm.size != required:
+            if shm is not None and (shm.size != required or shm.unlinked):
                 # stale cached ref from a same-name recreate — drop and reopen
                 try:
                     shm.close()

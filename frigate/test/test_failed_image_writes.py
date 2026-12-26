@@ -89,7 +89,7 @@ class TestFailedImageWrites(unittest.TestCase):
             self.metadata_updates.popleft() if self.metadata_updates else None
         )
         processor.event_end_subscriber.check_for_update.return_value = None
-        processor.frame_manager.get.return_value = np.full(
+        processor.frame_manager.get_pinned.return_value = np.full(
             (HEIGHT * 3 // 2, WIDTH), 128, np.uint8
         )
         processor.tracked_objects_queue = queue.Queue()

@@ -147,7 +147,7 @@ def main() -> None:
                         and name == "bench_a"
                     ):
                         continue
-                    supervisor.frame_manager.reading(name, reader, timestamp)
+                    supervisor.frame_manager.reading(slot, reader, timestamp)
             if (
                 supervisor.frame_manager.get(
                     slot, config.cameras[name].frame_shape_yuv, timestamp

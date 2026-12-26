@@ -7,14 +7,12 @@ import subprocess as sp
 import threading
 import time
 from collections import defaultdict, deque
-from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from multiprocessing import Queue, Value
 from multiprocessing.synchronize import Event as MpEvent
 from typing import Any
 
-import numpy as np
 import psutil
 
 from frigate.camera import CameraMetrics
@@ -41,8 +39,8 @@ from frigate.log import LogPipe
 from frigate.util.builtin import EventsPerSecond, get_record_segment_time
 from frigate.util.ffmpeg import start_or_restart_ffmpeg, stop_ffmpeg
 from frigate.util.image import (
+    FrameLedger,
     FrameManager,
-    FrameReader,
     SharedMemoryFrameManager,
 )
 from frigate.util.process import FrigateProcess
@@ -79,63 +77,123 @@ def _close_process_stdout(process: sp.Popen[Any] | None) -> None:
 
 
 class _FrameRing:
-    """Reuse the oldest consumed slot before touching another tmpfs segment."""
+    """Reserve writable slots in capture order, including across reconnects."""
 
     def __init__(
-        self,
-        times: np.ndarray,
-        readers: np.ndarray | None,
-        start: int,
-        discard: Callable[[int], None],
+        self, manager: FrameManager, camera: str, ledger: FrameLedger, start: int
     ) -> None:
-        self.readers = readers
-        self.discard = discard
+        self.manager = manager
+        self.ledger = ledger
         self.caught_up = 0
-        # On reconnect or capture replacement, keep outstanding frames in order.
-        self.pending = deque(sorted((float(t), i) for i, t in enumerate(times) if t))
+        self.last_queued: int | None = None
+        self.retry: int | None = None
+        self.names = [f"{camera}_frame{i}" for i in range(len(ledger.times))]
+        # Wall time can step backwards. The sequence lives in the same shared
+        # ledger as the stamp, surviving both FFmpeg and worker replacement.
+        sequences = ledger.sequences.tolist()
+        self.next_sequence = max(sequences) + 1
+        self.pending = sorted(
+            (i for i, seq in enumerate(sequences) if seq and ledger.times[i]),
+            key=sequences.__getitem__,
+        )
         self.free = deque(
-            i for i in (*range(start, len(times)), *range(start)) if not times[i]
+            i
+            for i in (*range(start, len(sequences)), *range(start))
+            if not sequences[i] or not ledger.times[i]
         )
 
-    def take(self) -> int:
-        """Grow on lag, falling back to the original FIFO at capacity."""
-        if len(self.pending) >= MIN_ACTIVE_SLOTS and self.readers is not None:
-            # Output is downstream of tracking and object processing. Review
-            # and embeddings join when they first receive video. Compare by
-            # identity rather than wall-clock order (NTP can step backwards).
-            cursors = self.readers.tolist()
-            waiting = set(cursors)
-            waiting.discard(0)
-            for age, (stamp, _) in enumerate(reversed(self.pending)):
-                waiting.discard(stamp)
-                if not waiting:
-                    break
+    def _lock_consumed(self, cursor: int) -> int | None:
+        for index in self.pending:
+            seq = int(self.ledger.sequences[index])
+            if seq >= cursor:
+                break
+            # The object queue is independent of video. Retain just the slots
+            # with outstanding work, bounded by the normal FIFO lifetime if a
+            # message was dropped or the subscriber restarted.
+            outstanding = (
+                self.ledger.events_sent[index] != self.ledger.events_read[index]
+            )
+            if outstanding and self.next_sequence - seq < len(self.names):
+                continue
+            if self.manager.lock_slot(self.names[index]):
+                self.pending.remove(index)
+                return index
+        return None
 
-            if (
-                cursors[FrameReader.output]
-                and not waiting
-                and age < len(self.pending) - 1
-            ):
-                # Avoid churning pages on brief fluctuations. Release at most
-                # one spare per frame after a full ring of timely reads.
-                self.caught_up = self.caught_up + 1 if age < MIN_ACTIVE_SLOTS - 1 else 0
+    def _discard_locked(self, index: int) -> None:
+        # MADV_REMOVE changes pixels in every mapping. Hold the same exclusive
+        # lock as a write so a thumbnail or Birdseye pin can never be punched.
+        name = self.names[index]
+        try:
+            self.ledger.times[index] = 0
+            self.ledger.sequences[index] = 0
+            buf = self.manager.write(name)
+            if buf is not None and hasattr(mmap, "MADV_REMOVE"):
+                try:
+                    buf.obj.madvise(mmap.MADV_REMOVE)
+                except OSError:
+                    # Unsupported backing stores still allow normal slot reuse.
+                    pass
+            self.free.appendleft(index)
+        finally:
+            self.manager.unlock_slot(name)
+
+    def take(self) -> int:
+        """Lock a released slot, growing up to capacity for lag or pins."""
+        if self.retry is not None:
+            index, self.retry = self.retry, None
+            if self.manager.lock_slot(self.names[index]):
+                return index
+            self.free.append(index)
+
+        if len(self.pending) >= MIN_ACTIVE_SLOTS:
+            # A zero cursor means the subscriber has not acknowledged *any*
+            # frames yet. It can already have work waiting in its socket.
+            cursor = min(self.ledger.readers.tolist())
+            index = self._lock_consumed(cursor)
+            if index is not None:
+                timely = self.next_sequence - cursor < MIN_ACTIVE_SLOTS
+                self.caught_up = self.caught_up + 1 if timely else 0
                 if (
                     self.caught_up >= MIN_ACTIVE_SLOTS
-                    and len(self.pending) > MIN_ACTIVE_SLOTS
+                    and len(self.pending) >= MIN_ACTIVE_SLOTS
                 ):
-                    _, spare = self.pending.popleft()
-                    self.discard(spare)
-                    self.free.appendleft(spare)
-                return self.pending.popleft()[1]
+                    spare = self._lock_consumed(cursor)
+                    if spare is not None:
+                        self._discard_locked(spare)
+                return index
 
         self.caught_up = 0
-        if self.free:
-            return self.free.popleft()
-        return self.pending.popleft()[1]
+        for _ in range(len(self.free)):
+            index = self.free.popleft()
+            if self.manager.lock_slot(self.names[index]):
+                return index
+            self.free.append(index)
 
-    def publish(self, index: int, stamp: float) -> None:
-        """Keep a successfully queued slot until readers move past it."""
-        self.pending.append((stamp, index))
+        # At capacity, keep the last delivery readable through the pipe wait.
+        # If every other slot is pinned, replace an inode without disturbing
+        # readers that still own the old mapping.
+        for index in self.pending:
+            if index != self.last_queued and self.manager.lock_slot(self.names[index]):
+                self.pending.remove(index)
+                return index
+        index = self.free.popleft() if self.free else self.pending.pop(0)
+        self.ledger.times[index] = 0
+        self.manager.lock_slot(self.names[index], replace=True)
+        return index
+
+    def stamp(self, index: int, frame_time: float) -> None:
+        """Publish all metadata before readers can receive the queue entry."""
+        self.ledger.events_sent[index] = 0
+        self.ledger.events_read[index] = 0
+        self.ledger.sequences[index] = self.next_sequence
+        self.ledger.times[index] = frame_time
+
+    def publish(self, index: int) -> None:
+        """Keep the delivered slot until readers advance or the ring fills."""
+        self.pending.append(index)
+        self.last_queued = index
+        self.next_sequence += 1
 
 
 def capture_frames(
@@ -156,30 +214,15 @@ def capture_frames(
     frame_rate.start()
     skipped_eps = EventsPerSecond()
     skipped_eps.start()
-    frame_times = frame_manager.frame_times(config.name)
-    if frame_times is None or len(frame_times) != shm_frame_count:
+    ledger = frame_manager.frame_ledger(config.name)
+    if ledger is None or len(ledger.times) != shm_frame_count:
         logger.error(
             "%s: Frame times shared memory is unavailable, exiting capture thread",
             config.name,
         )
         return
 
-    def discard(index: int) -> None:
-        # Punch a hole in tmpfs without unlinking the named slot or invalidating
-        # other processes' mappings. MADV_DONTNEED alone would retain the pages.
-        frame_times[index] = 0
-        buf = frame_manager.write(f"{config.name}_frame{index}")
-        if buf is not None and hasattr(mmap, "MADV_REMOVE"):
-            try:
-                buf.obj.madvise(mmap.MADV_REMOVE)
-            except OSError:
-                # An unsupported backing store still permits normal slot reuse.
-                pass
-
-    ring = _FrameRing(
-        frame_times, frame_manager.frame_readers(config.name), frame_index, discard
-    )
-    frame_index = ring.take()
+    ring = _FrameRing(frame_manager, config.name, ledger, frame_index)
     while not stop_event.is_set():
         # CameraWatchdog applies enabled updates onto this same CameraConfig
         # before it stops ffmpeg. Do not subscribe here: it would be rebuilt per
@@ -191,25 +234,26 @@ def capture_frames(
         fps.value = frame_rate.eps()
         skipped_fps.value = skipped_eps.eps()
         current_frame.value = datetime.now().timestamp()
-        frame_name = f"{config.name}_frame{frame_index}"
-        frame_buffer = frame_manager.write(frame_name)
-        if frame_buffer is None:
-            logger.error(
-                "%s: Frame buffer %s is unavailable, exiting capture thread",
-                config.name,
-                frame_name,
-            )
-            break
-
-        # readinto fills the slot for the whole pipe wait, so readers must not
-        # match it until the frame is complete
-        frame_times[frame_index] = 0
+        try:
+            frame_index = ring.take()
+            frame_name = ring.names[frame_index]
+        except OSError:
+            logger.exception("%s: Unable to reserve a frame buffer", config.name)
+            return
 
         try:
+            ledger.times[frame_index] = 0
+            frame_buffer = frame_manager.write(frame_name)
+            if frame_buffer is None:
+                logger.error(
+                    "%s: Frame buffer %s is unavailable", config.name, frame_name
+                )
+                return
             if ffmpeg_process.stdout.readinto(frame_buffer) != frame_size:
                 raise EOFError("incomplete frame")
+            ring.stamp(frame_index, current_frame.value)
         except Exception:
-            # shutdown has been initiated
+            ring.retry = frame_index
             if stop_event.is_set():
                 break
 
@@ -222,8 +266,9 @@ def capture_frames(
                 break
 
             continue
+        finally:
+            frame_manager.unlock_slot(frame_name)
 
-        frame_times[frame_index] = current_frame.value
         frame_rate.update()
 
         # don't lock the queue to check, just try since it should rarely be full
@@ -231,12 +276,13 @@ def capture_frames(
             # add to the queue
             frame_queue.put((frame_name, current_frame.value), False)
         except queue.Full:
-            # nobody was told about this slot, so the next frame reuses it
+            # Nobody was told about this slot, so retry it on the next read.
+            ledger.times[frame_index] = 0
+            ring.retry = frame_index
             skipped_eps.update()
             continue
 
-        ring.publish(frame_index, current_frame.value)
-        frame_index = ring.take()
+        ring.publish(frame_index)
 
 
 @dataclass

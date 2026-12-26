@@ -128,19 +128,29 @@ class TrackedObjectProcessor(threading.Thread):
     def create_camera_state(self, camera: str) -> None:
         """Creates a new camera state."""
 
-        def start(
-            camera: str, obj: TrackedObject, frame_name: str, frame_time: float
+        def publish_event(
+            state: EventStateEnum,
+            camera: str,
+            obj: TrackedObject,
+            frame_name: str,
+            frame_time: float,
         ) -> None:
+            self.frame_manager.object_event(frame_name, frame_time, received=False)
             self.event_sender.publish(
                 (
                     EventTypeEnum.tracked_object,
-                    EventStateEnum.start,
+                    state,
                     camera,
                     frame_name,
                     obj.to_dict(),
                     frame_time,
                 )
             )
+
+        def start(
+            camera: str, obj: TrackedObject, frame_name: str, frame_time: float
+        ) -> None:
+            publish_event(EventStateEnum.start, camera, obj, frame_name, frame_time)
 
         def update(
             camera: str, obj: TrackedObject, frame_name: str, frame_time: float
@@ -157,16 +167,7 @@ class TrackedObjectProcessor(threading.Thread):
             }
             self.dispatcher.publish("events", json.dumps(message), retain=False)
             obj.previous = after
-            self.event_sender.publish(
-                (
-                    EventTypeEnum.tracked_object,
-                    EventStateEnum.update,
-                    camera,
-                    frame_name,
-                    obj.to_dict(),
-                    frame_time,
-                )
-            )
+            publish_event(EventStateEnum.update, camera, obj, frame_name, frame_time)
 
         def autotrack(
             camera: str, obj: TrackedObject, frame_name: str, frame_time: float
@@ -199,16 +200,7 @@ class TrackedObjectProcessor(threading.Thread):
                 self.dispatcher.publish("events", json.dumps(message), retain=False)
                 self.ptz_autotracker_thread.end_object(camera, obj)
 
-            self.event_sender.publish(
-                (
-                    EventTypeEnum.tracked_object,
-                    EventStateEnum.end,
-                    camera,
-                    frame_name,
-                    obj.to_dict(),
-                    frame_time,
-                )
-            )
+            publish_event(EventStateEnum.end, camera, obj, frame_name, frame_time)
 
         def snapshot(camera: str, obj: TrackedObject) -> bool:
             mqtt_config: CameraMqttConfig = camera_state.camera_config.mqtt
@@ -400,7 +392,7 @@ class TrackedObjectProcessor(threading.Thread):
             if self.birdseye_yuv_shape is None:
                 return None
 
-            return self.frame_manager.get("birdseye", self.birdseye_yuv_shape)
+            return self.frame_manager.get_pinned("birdseye", self.birdseye_yuv_shape)
 
         camera_state = self.get_camera_state(camera)
 

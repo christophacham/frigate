@@ -519,7 +519,7 @@ class ReviewSegmentMaintainer(threading.Thread):
         if len(objects) <= pending.frame_active_count:
             return
 
-        yuv_frame = self.frame_manager.get(
+        yuv_frame = self.frame_manager.get_pinned(
             frame_name, camera_config.frame_shape_yuv, frame_time
         )
 
@@ -625,7 +625,7 @@ class ReviewSegmentMaintainer(threading.Thread):
             if should_update_state:
                 try:
                     if should_update_image:
-                        yuv_frame = self.frame_manager.get(
+                        yuv_frame = self.frame_manager.get_pinned(
                             frame_name, camera_config.frame_shape_yuv, frame_time
                         )
 
@@ -648,7 +648,7 @@ class ReviewSegmentMaintainer(threading.Thread):
         if not has_activity:
             if not segment.has_frame:
                 try:
-                    yuv_frame = self.frame_manager.get(
+                    yuv_frame = self.frame_manager.get_pinned(
                         frame_name, camera_config.frame_shape_yuv, frame_time
                     )
 
@@ -740,7 +740,7 @@ class ReviewSegmentMaintainer(threading.Thread):
                 self._activate_segment(new_segment)
 
                 try:
-                    yuv_frame = self.frame_manager.get(
+                    yuv_frame = self.frame_manager.get_pinned(
                         frame_name, camera_config.frame_shape_yuv, frame_time
                     )
 
@@ -819,7 +819,7 @@ class ReviewSegmentMaintainer(threading.Thread):
                 continue
 
             if topic == DetectionTypeEnum.video.value:
-                self.frame_manager.reading(camera, FrameReader.review, frame_time)
+                self.frame_manager.reading(frame_name, FrameReader.review, frame_time)
 
             if (
                 not self.config.cameras[camera].enabled

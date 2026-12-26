@@ -543,18 +543,21 @@ class EmbeddingMaintainer(threading.Thread):
         if camera_config is None:
             return
 
-        # no need to process updated objects if no processors are active
+        # Skip mapping pixels when there is no consumer for this event.
         if len(self.realtime_processors) == 0 and len(self.post_processors) == 0:
+            self.frame_manager.object_event(frame_name, frame_time, received=True)
             logger.debug(
                 f"No processors active - realtime: {len(self.realtime_processors)}, post: {len(self.post_processors)}"
             )
             return
 
         # Create our own thumbnail based on the bounding box and the frame time
-        yuv_frame = self.frame_manager.get(
+        yuv_frame = self.frame_manager.get_pinned(
             frame_name, camera_config.frame_shape_yuv, frame_time
         )
 
+        # The pin now protects this mapping even if capture wraps during inference.
+        self.frame_manager.object_event(frame_name, frame_time, received=True)
         if yuv_frame is None:
             logger.debug(
                 "Unable to process object update because frame is unavailable."
@@ -803,10 +806,7 @@ class EmbeddingMaintainer(threading.Thread):
         if camera_config is None:
             return
 
-        # Object updates arrive on a separate queue and can still reference
-        # earlier frames. Hold the cursor while that queue is backlogged.
-        if not self.event_subscriber.socket.poll(0):
-            self.frame_manager.reading(camera, FrameReader.embeddings, frame_time)
+        self.frame_manager.reading(frame_name, FrameReader.embeddings, frame_time)
         dedicated_lpr_enabled = (
             camera_config.type == CameraTypeEnum.lpr
             and "license_plate" not in camera_config.objects.track
@@ -821,7 +821,7 @@ class EmbeddingMaintainer(threading.Thread):
             # no active features that use this data
             return
 
-        yuv_frame = self.frame_manager.get(
+        yuv_frame = self.frame_manager.get_pinned(
             frame_name, camera_config.frame_shape_yuv, frame_time
         )
 
