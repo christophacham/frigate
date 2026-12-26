@@ -69,6 +69,11 @@ class AudioTranscriptionPostProcessor(PostProcessorApi):
 
     def __build_recognizer(self) -> None:
         try:
+            if self.config.audio_transcription.device == "GPU":
+                from frigate.util.cuda import ensure_cuda_dlls
+
+                ensure_cuda_dlls()
+
             # Import dynamically to avoid crashes on systems without AVX support
             from faster_whisper import WhisperModel
 

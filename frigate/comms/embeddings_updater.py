@@ -8,12 +8,14 @@ from typing import Any
 
 import zmq
 
+from frigate.comms.zmq_endpoints import zmq_endpoint
+
 from .zmq_proxy import Subscriber
 
 logger = logging.getLogger(__name__)
 
 
-SOCKET_REP_REQ = "ipc:///tmp/cache/embeddings"
+SOCKET_REP_REQ = zmq_endpoint("embeddings")
 
 
 class EmbeddingsRequestEnum(Enum):

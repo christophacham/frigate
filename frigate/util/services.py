@@ -7,10 +7,10 @@ import json
 import logging
 import os
 import re
-import resource
 import shutil
 import signal
 import subprocess as sp
+import sys
 import time
 import traceback
 from datetime import datetime
@@ -1969,6 +1969,11 @@ def process_logs(
 
 
 def set_file_limit() -> None:
+    if sys.platform == "win32":
+        return
+
+    import resource
+
     # Newer versions of containerd 2.X+ impose a very low soft file limit of 1024
     # This applies to OSs like HA OS (see https://github.com/home-assistant/operating-system/issues/4110)
     # Attempt to increase this limit

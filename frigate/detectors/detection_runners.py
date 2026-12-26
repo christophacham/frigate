@@ -4,6 +4,7 @@ import ctypes
 import logging
 import os
 import platform
+import sys
 import threading
 from abc import ABC, abstractmethod
 from typing import Any
@@ -222,8 +223,9 @@ def enable_cuda_blocking_sync(device_id: int) -> bool:
     if key in _cuda_blocking_sync_devices:
         return True
 
+    cuda_lib_name = "nvcuda.dll" if sys.platform == "win32" else "libcuda.so.1"
     try:
-        libcuda = ctypes.CDLL("libcuda.so.1")
+        libcuda = ctypes.CDLL(cuda_lib_name)
     except OSError:
         logger.debug("CUDA driver not found, leaving GPU sync scheduling unchanged")
         return False

@@ -4,6 +4,7 @@ import datetime
 import logging
 import os
 import subprocess as sp
+import sys
 import threading
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
@@ -1095,6 +1096,21 @@ class UntrackedSharedMemory(_mpshm.SharedMemory):
                 _mprt.unregister(self._name, "shared_memory")
 
 
+def _shm_size_matches(actual: int, required: int) -> bool:
+    """Return True when a shared-memory mapping matches the requested byte size.
+
+    On Windows, VirtualQuery rounds opened file-mapping sizes up to the 4 KiB
+    page boundary, so an opened segment can be up to 4095 bytes larger than the
+    requested logical frame size.
+    """
+    if actual == required:
+        return True
+    if sys.platform == "win32":
+        page_aligned = ((required + 4095) // 4096) * 4096
+        return actual == page_aligned
+    return False
+
+
 class SharedMemoryFrameManager(FrameManager):
     def __init__(self):
         self.shm_store: dict[str, UntrackedSharedMemory] = {}
@@ -1177,8 +1193,8 @@ class SharedMemoryFrameManager(FrameManager):
         try:
             required = int(np.prod(shape))
             shm = self.shm_store.get(name)
-            if shm is not None and shm.size != required:
-                # stale cached ref from a same-name recreate — drop and reopen
+            if shm is not None and not _shm_size_matches(shm.size, required):
+                # stale cached ref from a same-name recreate: drop and reopen
                 try:
                     shm.close()
                 except Exception:
@@ -1187,7 +1203,7 @@ class SharedMemoryFrameManager(FrameManager):
                 shm = None
             if shm is None:
                 shm = UntrackedSharedMemory(name=name)
-                if shm.size != required:
+                if not _shm_size_matches(shm.size, required):
                     # mid-recreate: OS segment doesn't match shape yet; skip
                     try:
                         shm.close()
@@ -1195,7 +1211,7 @@ class SharedMemoryFrameManager(FrameManager):
                         pass
                     return None
                 self.shm_store[name] = shm
-            return np.ndarray(shape, dtype=np.uint8, buffer=shm.buf)
+            return np.ndarray(shape, dtype=np.uint8, buffer=shm.buf[:required])
         except FileNotFoundError:
             return None
 

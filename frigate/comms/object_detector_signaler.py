@@ -4,8 +4,10 @@ import threading
 
 import zmq
 
-SOCKET_PUB = "ipc:///tmp/cache/detector_pub"
-SOCKET_SUB = "ipc:///tmp/cache/detector_sub"
+from frigate.comms.zmq_endpoints import zmq_endpoint
+
+SOCKET_PUB = zmq_endpoint("detector_pub")
+SOCKET_SUB = zmq_endpoint("detector_sub")
 
 
 class ZmqProxyRunner(threading.Thread):
@@ -39,7 +41,7 @@ class DetectorProxy:
 
     def stop(self) -> None:
         # destroying the context will tell the proxy to stop
-        self.context.destroy()
+        self.context.destroy(linger=0)
         self.runner.join()
 
 

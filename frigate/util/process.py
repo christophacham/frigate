@@ -1,20 +1,27 @@
 import atexit
+import contextlib
 import faulthandler
 import logging
 import multiprocessing as mp
 import os
 import pathlib
 import subprocess
+import sys
 import threading
 from collections.abc import Callable
 from logging.handlers import QueueHandler
 from multiprocessing.synchronize import Event as MpEvent
 
+import psutil
 from setproctitle import setproctitle
 
 import frigate.log
 from frigate.config.logger import LoggerConfig
-from frigate.const import CONFIG_DIR
+from frigate.const import (
+    CONFIG_DIR,
+    PROCESS_PRIORITY_HIGH,
+    PROCESS_PRIORITY_LOW,
+)
 
 
 class BaseProcess(mp.Process):
@@ -54,8 +61,23 @@ class FrigateProcess(BaseProcess):
         self.__log_queue = frigate.log.log_listener.queue
         self.__memray_tracker = None
 
+    def _apply_process_priority(self) -> None:
+        if hasattr(os, "nice"):
+            os.nice(self.priority)
+            return
+
+        if sys.platform == "win32":
+            with contextlib.suppress(psutil.Error, AttributeError):
+                if self.priority >= PROCESS_PRIORITY_LOW:
+                    priority_class = psutil.BELOW_NORMAL_PRIORITY_CLASS
+                elif self.priority <= PROCESS_PRIORITY_HIGH:
+                    priority_class = psutil.ABOVE_NORMAL_PRIORITY_CLASS
+                else:
+                    priority_class = psutil.NORMAL_PRIORITY_CLASS
+                psutil.Process().nice(priority_class)
+
     def pre_run_setup(self, logConfig: LoggerConfig | None = None) -> None:
-        os.nice(self.priority)
+        self._apply_process_priority()
         setproctitle(self.name)
         threading.current_thread().name = f"process:{self.name}"
         faulthandler.enable()

@@ -6,10 +6,11 @@ from typing import Generic, TypeVar
 
 import zmq
 
+from frigate.comms.zmq_endpoints import zmq_endpoint
 from frigate.const import FAST_QUEUE_TIMEOUT
 
-SOCKET_PUB = "ipc:///tmp/cache/proxy_pub"
-SOCKET_SUB = "ipc:///tmp/cache/proxy_sub"
+SOCKET_PUB = zmq_endpoint("proxy_pub")
+SOCKET_SUB = zmq_endpoint("proxy_sub")
 
 
 class ZmqProxyRunner(threading.Thread):

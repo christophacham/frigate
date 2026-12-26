@@ -2,13 +2,22 @@
 
 import base64
 import contextlib
-import fcntl
 import logging
 import os
+import sys
 import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+
+if sys.platform == "win32":
+    import msvcrt
+
+    fcntl = None
+else:
+    import fcntl
+
+    msvcrt = None  # type: ignore[assignment]
 
 import cv2
 from numpy import ndarray
@@ -471,7 +480,11 @@ class FileLock:
             start_time = time.monotonic()
             while time.monotonic() - start_time < timeout:
                 try:
-                    fcntl.flock(self._fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    if fcntl is not None:
+                        fcntl.flock(self._fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    elif msvcrt is not None:
+                        os.lseek(self._fd, 0, os.SEEK_SET)
+                        msvcrt.locking(self._fd, msvcrt.LK_NBLCK, 1)
                     self._acquired = True
                     logger.debug(f"Acquired lock: {self.lock_path}")
                     return True
@@ -511,20 +524,26 @@ class FileLock:
             return
 
         try:
-            # Close file descriptor and release fcntl lock
+            # Close file descriptor and release file lock
             if self._fd is not None:
                 try:
-                    fcntl.flock(self._fd, fcntl.LOCK_UN)
+                    if fcntl is not None:
+                        fcntl.flock(self._fd, fcntl.LOCK_UN)
+                    elif msvcrt is not None:
+                        with contextlib.suppress(OSError):
+                            os.lseek(self._fd, 0, os.SEEK_SET)
+                            msvcrt.locking(self._fd, msvcrt.LK_UNLCK, 1)
                     os.close(self._fd)
                 except Exception as e:
                     logger.warning(f"Error closing lock file descriptor: {e}")
                 finally:
                     self._fd = None
 
-            # Remove lock file
+            # Remove lock file (on Windows another contender may hold an open handle)
             if self.lock_path.exists():
-                self.lock_path.unlink()
-                logger.debug(f"Released lock: {self.lock_path}")
+                with contextlib.suppress(PermissionError):
+                    self.lock_path.unlink()
+                    logger.debug(f"Released lock: {self.lock_path}")
 
         except FileNotFoundError:
             # Lock file already removed, that's fine

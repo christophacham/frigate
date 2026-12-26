@@ -207,8 +207,40 @@ def detect_amd_gpu() -> DetectionHardware | None:
     return _hardware("onnx:amd", "onnx", "AMD GPU", units)
 
 
+def enumerate_nvml_gpus() -> list[tuple[int, str]]:
+    """Enumerate discrete NVIDIA GPUs via NVML when procfs entries are absent."""
+    try:
+        import py3nvml.py3nvml as nvml
+    except ImportError:
+        return []
+
+    try:
+        nvml.nvmlInit()
+    except Exception:
+        return []
+
+    gpus: list[tuple[int, str]] = []
+    try:
+        count = nvml.nvmlDeviceGetCount()
+        for index in range(count):
+            handle = nvml.nvmlDeviceGetHandleByIndex(index)
+            gpu_name = nvml.nvmlDeviceGetName(handle)
+            if isinstance(gpu_name, bytes):
+                gpu_name = gpu_name.decode("utf-8", errors="replace")
+            gpus.append((index, str(gpu_name or f"GPU {index}")))
+    except Exception:
+        return []
+    finally:
+        try:
+            nvml.nvmlShutdown()
+        except Exception:
+            pass
+
+    return gpus
+
+
 def detect_nvidia_gpu() -> DetectionHardware | None:
-    """Find discrete Nvidia GPUs through the nvidia driver's proc entries."""
+    """Find discrete Nvidia GPUs through proc entries (Linux) or NVML (WSL2/Windows)."""
     units = []
 
     for index, gpu_dir in enumerate(sorted(glob(f"{PROC_ROOT}/driver/nvidia/gpus/*"))):
@@ -221,6 +253,10 @@ def detect_nvidia_gpu() -> DetectionHardware | None:
                 break
 
         units.append(HardwareUnit(device=f"onnx:{index}", label=name))
+
+    if not units:
+        for index, label in enumerate_nvml_gpus():
+            units.append(HardwareUnit(device=f"onnx:{index}", label=label))
 
     if not units:
         return None

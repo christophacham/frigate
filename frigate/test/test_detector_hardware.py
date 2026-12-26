@@ -1,9 +1,10 @@
 """Tests for detection hardware discovery."""
 
 import os
+import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from frigate.detectors import hardware
 from frigate.detectors.detector_types import config_types
@@ -36,6 +37,10 @@ class HardwareProbeTestCase(unittest.TestCase):
         drm = patch.object(hardware, "enumerate_drm_devices", return_value={})
         self.drm = drm.start()
         self.addCleanup(drm.stop)
+
+        nvml = patch.object(hardware, "enumerate_nvml_gpus", return_value=[])
+        self.nvml = nvml.start()
+        self.addCleanup(nvml.stop)
 
     def probe(self) -> dict[str, hardware.DetectionHardware]:
         return {found.key: found for found in HardwareProber().probe()}
@@ -164,6 +169,63 @@ class TestNvidia(HardwareProbeTestCase):
         write(os.path.join(self.etc_root, "nv_tegra_release"), "# R36 (release)")
 
         self.assertEqual(self.probe()["tensorrt"].units[0].device, "tensorrt:0")
+
+    def test_falls_back_to_nvml_when_proc_entries_are_absent(self):
+        self.nvml.return_value = [(0, "NVIDIA GeForce GTX 1660 SUPER")]
+
+        gpu = self.probe()["onnx:nvidia"]
+
+        self.assertEqual(gpu.name, "NVIDIA GeForce GTX 1660 SUPER")
+        self.assertEqual([unit.device for unit in gpu.units], ["onnx:0"])
+
+    def test_proc_entries_take_precedence_over_nvml(self):
+        self._add_gpu("0000:01:00.0", "NVIDIA GeForce RTX 3060")
+        self.nvml.return_value = [(0, "NVIDIA GeForce GTX 1660 SUPER")]
+
+        gpu = self.probe()["onnx:nvidia"]
+
+        self.assertEqual(gpu.name, "NVIDIA GeForce RTX 3060")
+
+
+class TestEnumerateNvmlGpus(unittest.TestCase):
+    def test_enumerate_nvml_gpus_decodes_bytes_and_shuts_down(self):
+        fake_nvml = MagicMock()
+        fake_nvml.nvmlDeviceGetCount.return_value = 2
+        fake_nvml.nvmlDeviceGetHandleByIndex.side_effect = ["h0", "h1"]
+        fake_nvml.nvmlDeviceGetName.side_effect = [
+            b"NVIDIA GeForce GTX 1660 SUPER",
+            "NVIDIA GeForce RTX 4090",
+        ]
+        fake_pkg = MagicMock()
+        fake_pkg.py3nvml = fake_nvml
+
+        with patch.dict(
+            sys.modules, {"py3nvml": fake_pkg, "py3nvml.py3nvml": fake_nvml}
+        ):
+            gpus = hardware.enumerate_nvml_gpus()
+
+        self.assertEqual(
+            gpus,
+            [
+                (0, "NVIDIA GeForce GTX 1660 SUPER"),
+                (1, "NVIDIA GeForce RTX 4090"),
+            ],
+        )
+        fake_nvml.nvmlInit.assert_called_once()
+        fake_nvml.nvmlShutdown.assert_called_once()
+
+    def test_enumerate_nvml_gpus_returns_empty_when_init_fails(self):
+        fake_nvml = MagicMock()
+        fake_nvml.nvmlInit.side_effect = RuntimeError("no driver")
+        fake_pkg = MagicMock()
+        fake_pkg.py3nvml = fake_nvml
+
+        with patch.dict(
+            sys.modules, {"py3nvml": fake_pkg, "py3nvml.py3nvml": fake_nvml}
+        ):
+            self.assertEqual(hardware.enumerate_nvml_gpus(), [])
+
+        fake_nvml.nvmlShutdown.assert_not_called()
 
 
 class TestAccelerators(HardwareProbeTestCase):

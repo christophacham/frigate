@@ -483,5 +483,7 @@ class RemoteObjectDetector:
 
     def cleanup(self) -> None:
         self.detector_subscriber.stop()
+        self.shm.close()
         self.shm.unlink()
+        self.out_shm.close()
         self.out_shm.unlink()
