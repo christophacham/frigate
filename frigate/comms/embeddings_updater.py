@@ -8,8 +8,6 @@ from typing import Any
 
 import zmq
 
-from .zmq_proxy import Subscriber
-
 logger = logging.getLogger(__name__)
 
 
@@ -45,7 +43,10 @@ class EmbeddingsResponder:
         self.socket.bind(SOCKET_REP_REQ)
 
     def check_for_request(
-        self, process: Callable, subscribers: Sequence[Subscriber] = ()
+        self,
+        process: Callable,
+        subscribers: Sequence[Any] = (),
+        timeout: float = 0.01,
     ) -> None:
         """Handle queued requests, waiting briefly for one to arrive.
 
@@ -53,11 +54,12 @@ class EmbeddingsResponder:
             process: Handles the topic and data of a request
             subscribers: Subscribers whose messages end the wait early, so a
                 caller that also reads them isn't held up
+            timeout: Maximum seconds to wait when no request is already queued
         """
         sockets = [self.socket, *(subscriber.socket for subscriber in subscribers)]
 
         while True:  # load all messages that are queued
-            ready, _, _ = zmq.select(sockets, [], [], 0.01)
+            ready, _, _ = zmq.select(sockets, [], [], timeout)
 
             if self.socket not in ready:
                 break

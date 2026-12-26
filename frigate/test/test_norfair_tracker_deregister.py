@@ -36,7 +36,7 @@ class TestNorfairTrackerDeregister(unittest.TestCase):
         camera_config = config.cameras[CAMERA]
         self.tracker = NorfairTracker(camera_config, PTZMetrics())
         self.tracker.frame_manager = MagicMock()
-        self.tracker.frame_manager.get.return_value = np.zeros(
+        self.tracker.frame_manager.get_pinned.return_value = np.zeros(
             camera_config.frame_shape_yuv, dtype=np.uint8
         )
         self.frame_time = 1000.0

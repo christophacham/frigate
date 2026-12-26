@@ -471,7 +471,9 @@ class TestEmbeddingsObjectUpdateVerifiesFrame(unittest.TestCase):
 
         maintainer._process_updates()
 
-        maintainer.frame_manager.get.assert_called_once_with("cam_frame4", (6, 4), 13.0)
+        maintainer.frame_manager.get_pinned.assert_called_once_with(
+            "cam_frame4", (6, 4), 13.0
+        )
         maintainer.frame_manager.close.assert_not_called()
 
 

@@ -990,6 +990,13 @@ class FrameManager(ABC):
         pass
 
     @abstractmethod
+    def get_pinned(
+        self, name: str, shape: tuple[int, ...], frame_time: float | None = None
+    ) -> np.ndarray | None:
+        """Retain a read-only pinned frame independent of the manager's cache."""
+        pass
+
+    @abstractmethod
     def lock_slot(self, name: str, *, replace: bool = False) -> bool:
         """Reserve a capture slot for writing."""
         pass
@@ -1059,11 +1066,14 @@ class UntrackedSharedMemory(_mpshm.SharedMemory):
 
     @property
     def unlinked(self) -> bool:
-        """Whether a pinned slot has been replaced under the same name."""
+        """Whether a pinned slot has been replaced or unlinked under the same name."""
         # Birdseye may still have a hard link to a retired camera slot.
-        return not os.path.samestat(
-            os.fstat(self._fd), os.stat(f"/dev/shm/{self.name}")
-        )
+        try:
+            return not os.path.samestat(
+                os.fstat(self._fd), os.stat(f"/dev/shm/{self.name}")
+            )
+        except FileNotFoundError:
+            return True
 
     def unlink(self) -> None:
         if _mpshm._USE_POSIX and self._name:
@@ -1130,6 +1140,8 @@ class SharedMemoryFrameManager(FrameManager):
 
     def lock_slot(self, name: str, *, replace: bool = False) -> bool:
         """Skip pinned slots. If the entire ring is pinned, replace one inode."""
+        if name in self.shm_store and self.shm_store[name].unlinked:
+            self.close(name)
         if name not in self.shm_store:
             self.shm_store[name] = UntrackedSharedMemory(name=name)
         shm = self.shm_store[name]
@@ -1291,6 +1303,15 @@ class SharedMemoryFrameManager(FrameManager):
                 shm.unlink()
             except FileNotFoundError:
                 pass
+
+    def close_all(self) -> None:
+        """Close all cached shared memory mappings without unlinking them."""
+        for shm in self.shm_store.values():
+            try:
+                shm.close()
+            except Exception:
+                pass
+        self.shm_store.clear()
 
     def cleanup(self) -> None:
         for shm in self.shm_store.values():

@@ -4,10 +4,13 @@ import base64
 import datetime
 import json
 import logging
+import queue
 import threading
 from multiprocessing.synchronize import Event as MpEvent
 from typing import Any
+from uuid import uuid4
 
+import zmq
 from peewee import DoesNotExist
 
 from frigate.comms.config_updater import ConfigSubscriber
@@ -83,6 +86,15 @@ from .embeddings import Embeddings
 logger = logging.getLogger(__name__)
 
 MAX_THUMBNAILS = 10
+_FRAME_UNSET: Any = object()
+
+
+class _IntakeWakeSubscriber:
+    """Minimal subscriber shim exposing a ZMQ socket to EmbeddingsResponder."""
+
+    def __init__(self, socket: zmq.Socket) -> None:
+        self.socket = socket
+
 
 GENAI_UPDATE_TOPICS = frozenset(
     {
@@ -338,21 +350,183 @@ class EmbeddingMaintainer(threading.Thread):
         if updated_topics.keys() & GENAI_UPDATE_TOPICS:
             self._sync_genai_processors()
 
+    def _needs_frame_update_pixels(self, camera: str) -> bool:
+        """Return whether a raw video detection update requires SHM pixels."""
+        cameras = self.config.cameras
+        if not isinstance(cameras, dict):
+            return False
+
+        camera_config = cameras.get(camera)
+        if camera_config is None:
+            return False
+
+        dedicated_lpr_enabled = (
+            camera_config.type == CameraTypeEnum.lpr
+            and "license_plate" not in camera_config.objects.track
+        )
+        if dedicated_lpr_enabled:
+            return True
+
+        classification = getattr(self.config, "classification", None)
+        if classification is None:
+            return False
+
+        return any(
+            c.enabled and c.state_config and camera in c.state_config.cameras
+            for c in list(classification.custom.values())
+        )
+
+    def _start_shm_intake(self) -> None:
+        """Start a lightweight ZMQ intake thread that pins SHM frames immediately."""
+        event_sock = getattr(self.event_subscriber, "socket", None)
+        det_sock = getattr(self.detection_subscriber, "socket", None)
+        if not (
+            isinstance(event_sock, zmq.Socket) and isinstance(det_sock, zmq.Socket)
+        ):
+            self._intake_running = False
+            return
+
+        self._event_intake_queue: queue.Queue[tuple[Any, Any]] = queue.Queue()
+        self._frame_intake_queue: queue.Queue[tuple[tuple[Any, Any], Any]] = (
+            queue.Queue()
+        )
+        self._intake_stop = threading.Event()
+        self._intake_wake_ctx = zmq.Context()
+        wake_addr = f"inproc://embeddings-intake-wake-{uuid4().hex}"
+        self._intake_wake_rx = self._intake_wake_ctx.socket(zmq.PAIR)
+        self._intake_wake_rx.bind(wake_addr)
+        self._intake_wake_tx = self._intake_wake_ctx.socket(zmq.PAIR)
+        self._intake_wake_tx.connect(wake_addr)
+        self._intake_wake_sub = _IntakeWakeSubscriber(self._intake_wake_rx)
+        self._intake_running = True
+
+        def _notify_main() -> None:
+            try:
+                self._intake_wake_tx.send(b"\x01", flags=zmq.NOBLOCK)
+            except zmq.ZMQError:
+                pass
+
+        def _intake_loop() -> None:
+            sockets = [event_sock, det_sock]
+            while not self._intake_stop.is_set() and not self.stop_event.is_set():
+                try:
+                    ready, _, _ = zmq.select(sockets, [], [], 0.05)
+                except zmq.ZMQError:
+                    break
+
+                if not ready:
+                    continue
+
+                woke = False
+                if event_sock in ready:
+                    while not self._intake_stop.is_set():
+                        update = self.event_subscriber.check_for_update()
+                        if update is None:
+                            break
+                        prefetched: Any = _FRAME_UNSET
+                        frame_manager = getattr(self, "frame_manager", None)
+                        if (
+                            frame_manager is not None
+                            and isinstance(self.config.cameras, dict)
+                            and (self.realtime_processors or self.post_processors)
+                        ):
+                            (
+                                source_type,
+                                _event_type,
+                                camera,
+                                frame_name,
+                                _data,
+                                frame_time,
+                            ) = update
+                            if camera and source_type == EventTypeEnum.tracked_object:
+                                cam_cfg = self.config.cameras.get(camera)
+                                if cam_cfg is not None:
+                                    prefetched = frame_manager.get_pinned(
+                                        frame_name,
+                                        cam_cfg.frame_shape_yuv,
+                                        frame_time,
+                                    )
+                        self._event_intake_queue.put((update, prefetched))
+                        woke = True
+
+                if det_sock in ready:
+                    while not self._intake_stop.is_set():
+                        topic, data = self.detection_subscriber.check_for_update()
+                        if topic is None:
+                            break
+                        prefetched = _FRAME_UNSET
+                        frame_manager = getattr(self, "frame_manager", None)
+                        if (
+                            frame_manager is not None
+                            and isinstance(self.config.cameras, dict)
+                            and data is not None
+                        ):
+                            camera, frame_name, frame_time = (
+                                data[0],
+                                data[1],
+                                data[2],
+                            )
+                            if camera and self._needs_frame_update_pixels(camera):
+                                cam_cfg = self.config.cameras.get(camera)
+                                if cam_cfg is not None:
+                                    prefetched = frame_manager.get_pinned(
+                                        frame_name,
+                                        cam_cfg.frame_shape_yuv,
+                                        frame_time,
+                                    )
+                        self._frame_intake_queue.put(((topic, data), prefetched))
+                        woke = True
+
+                if woke:
+                    _notify_main()
+
+        self._intake_thread = threading.Thread(
+            target=_intake_loop,
+            name="embeddings_shm_intake",
+            daemon=True,
+        )
+        self._intake_thread.start()
+
+    def _drain_intake_wake(self) -> None:
+        """Consume any pending wakeup notifications from the intake thread."""
+        while True:
+            try:
+                self._intake_wake_rx.recv(flags=zmq.NOBLOCK)
+            except zmq.Again:
+                break
+            except zmq.ZMQError:
+                break
+
+    def _stop_shm_intake(self) -> None:
+        """Stop and clean up the SHM intake thread before closing subscribers."""
+        if not getattr(self, "_intake_running", False):
+            return
+        self._intake_stop.set()
+        self._intake_thread.join(timeout=2)
+        self._intake_running = False
+        self._intake_wake_tx.close(linger=0)
+        self._intake_wake_rx.close(linger=0)
+        self._intake_wake_ctx.destroy(linger=0)
+
     def run(self) -> None:
         """Maintain a SQLite-vec database for semantic search."""
-        while not self.stop_event.is_set():
-            self._check_camera_config_updates()
-            self._check_enrichment_config_updates()
-            self._process_requests()
-            self._process_updates()
-            self._process_recordings_updates()
-            self._process_review_updates()
-            self._process_frame_updates()
-            self._process_deferred_results()
-            self._expire_dedicated_lpr()
-            self._process_finalized()
-            self._process_event_metadata()
-            self._publish_runtime_devices()
+        self._start_shm_intake()
+        try:
+            while not self.stop_event.is_set():
+                self._check_camera_config_updates()
+                self._check_enrichment_config_updates()
+                self._process_requests()
+                self._process_updates()
+                self._process_recordings_updates()
+                self._process_review_updates()
+                self._process_frame_updates()
+                self._process_deferred_results()
+                self._expire_dedicated_lpr()
+                self._process_finalized()
+                self._process_event_metadata()
+                self._publish_runtime_devices()
+        finally:
+            self._stop_shm_intake()
 
         # Shutdown deferred processors
         for processor in self.realtime_processors:
@@ -513,13 +687,34 @@ class EmbeddingMaintainer(threading.Thread):
             except Exception as e:
                 logger.exception(f"Unable to handle embeddings request {e}")
 
-        self.embeddings_responder.check_for_request(
-            _handle_request, (self.event_subscriber, self.detection_subscriber)
-        )
+        if getattr(self, "_intake_running", False):
+            self._drain_intake_wake()
+            if (
+                not self._event_intake_queue.empty()
+                or not self._frame_intake_queue.empty()
+            ):
+                self.embeddings_responder.check_for_request(
+                    _handle_request, (), timeout=0.0
+                )
+            else:
+                self.embeddings_responder.check_for_request(
+                    _handle_request, (self._intake_wake_sub,), timeout=0.01
+                )
+        else:
+            self.embeddings_responder.check_for_request(
+                _handle_request, (self.event_subscriber, self.detection_subscriber)
+            )
 
     def _process_updates(self) -> None:
         """Process event updates"""
-        update = self.event_subscriber.check_for_update()
+        prefetched: Any = _FRAME_UNSET
+        if getattr(self, "_intake_running", False):
+            try:
+                update, prefetched = self._event_intake_queue.get_nowait()
+            except queue.Empty:
+                return
+        else:
+            update = self.event_subscriber.check_for_update()
 
         if update is None:
             return
@@ -551,9 +746,12 @@ class EmbeddingMaintainer(threading.Thread):
             return
 
         # Create our own thumbnail based on the bounding box and the frame time
-        yuv_frame = self.frame_manager.get(
-            frame_name, camera_config.frame_shape_yuv, frame_time
-        )
+        if prefetched is _FRAME_UNSET:
+            yuv_frame = self.frame_manager.get_pinned(
+                frame_name, camera_config.frame_shape_yuv, frame_time
+            )
+        else:
+            yuv_frame = prefetched
 
         if yuv_frame is None:
             logger.debug(
@@ -789,7 +987,14 @@ class EmbeddingMaintainer(threading.Thread):
 
     def _process_frame_updates(self) -> None:
         """Process event updates"""
-        (topic, data) = self.detection_subscriber.check_for_update()
+        prefetched: Any = _FRAME_UNSET
+        if getattr(self, "_intake_running", False):
+            try:
+                (topic, data), prefetched = self._frame_intake_queue.get_nowait()
+            except queue.Empty:
+                return
+        else:
+            (topic, data) = self.detection_subscriber.check_for_update()
 
         if topic is None:
             return
@@ -817,9 +1022,12 @@ class EmbeddingMaintainer(threading.Thread):
             # no active features that use this data
             return
 
-        yuv_frame = self.frame_manager.get(
-            frame_name, camera_config.frame_shape_yuv, frame_time
-        )
+        if prefetched is _FRAME_UNSET:
+            yuv_frame = self.frame_manager.get_pinned(
+                frame_name, camera_config.frame_shape_yuv, frame_time
+            )
+        else:
+            yuv_frame = prefetched
 
         if yuv_frame is None:
             logger.debug(

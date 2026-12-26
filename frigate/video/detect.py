@@ -320,11 +320,13 @@ def process_frames(
         camera_metrics.detection_frame.value = frame_time
         ptz_metrics.frame_time.value = frame_time
 
-        frame = frame_manager.get(frame_name, (frame_shape[0] * 3 // 2, frame_shape[1]))
+        frame = frame_manager.get_pinned(
+            frame_name, (frame_shape[0] * 3 // 2, frame_shape[1]), frame_time
+        )
 
         if frame is None:
             logger.debug(
-                f"{camera_config.name}: frame {frame_time} is not in memory store."
+                "%s: frame %s is not in memory store", camera_config.name, frame_time
             )
             continue
 
@@ -336,7 +338,7 @@ def process_frames(
 
         # if detection is disabled
         if not camera_config.detect.enabled:
-            object_tracker.match_and_update(frame_name, frame_time, [])
+            object_tracker.match_and_update(frame_name, frame_time, [], yuv_frame=frame)
         else:
             # get stationary object ids
             # check every Nth frame for stationary objects
@@ -467,11 +469,13 @@ def process_frames(
                 ]
                 # now that we have refined our detections, we need to track objects
                 object_tracker.match_and_update(
-                    frame_name, frame_time, tracked_detections
+                    frame_name, frame_time, tracked_detections, yuv_frame=frame
                 )
             # else, just update the frame times for the stationary objects
             else:
-                object_tracker.update_frame_times(frame_name, frame_time)
+                object_tracker.update_frame_times(
+                    frame_name, frame_time, yuv_frame=frame
+                )
 
         # build detections
         detections = {}

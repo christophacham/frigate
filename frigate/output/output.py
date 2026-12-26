@@ -3,8 +3,10 @@
 import datetime
 import logging
 import os
+import queue
 import shutil
 import threading
+from collections.abc import Callable
 from multiprocessing.synchronize import Event as MpEvent
 from wsgiref.simple_server import make_server
 
@@ -44,6 +46,7 @@ def check_disabled_camera_update(
     birdseye: Birdseye | None,
     previews: dict[str, PreviewRecorder],
     write_times: dict[str, float],
+    io_submit: Callable[[Callable[[], None]], None] | None = None,
 ) -> None:
     """Check if camera is disabled / offline and needs an update."""
     now = datetime.datetime.now().timestamp()
@@ -60,7 +63,7 @@ def check_disabled_camera_update(
             has_enabled_camera = True
         else:
             # flag camera as offline when it is disabled
-            previews[camera].flag_offline(now)
+            previews[camera].flag_offline(now, io_submit=io_submit)
 
         if birdseye and 1 < offline_time < 10:
             # Clear the tile directly instead of allocating a full offline frame.
@@ -164,6 +167,25 @@ class OutputProcess(FrigateProcess):
         if self.config.birdseye.enabled:
             birdseye = Birdseye(self.config, self.stop_event, websocket_server)
 
+        preview_io_queue: queue.Queue[Callable[[], None] | None] = queue.Queue()
+
+        def _preview_io_loop() -> None:
+            while True:
+                task = preview_io_queue.get()
+                if task is None:
+                    break
+                try:
+                    task()
+                except Exception:
+                    logger.exception("Error in output preview I/O worker")
+
+        preview_io_worker = threading.Thread(
+            target=_preview_io_loop,
+            name="output_preview_io",
+            daemon=True,
+        )
+        preview_io_worker.start()
+
         websocket_thread.start()
 
         while not self.stop_event.is_set():
@@ -223,7 +245,11 @@ class OutputProcess(FrigateProcess):
                 # check disabled cameras every 5 seconds
                 last_disabled_cam_check = now
                 check_disabled_camera_update(
-                    self.config, birdseye, preview_recorders, preview_write_times
+                    self.config,
+                    birdseye,
+                    preview_recorders,
+                    preview_write_times,
+                    io_submit=preview_io_queue.put,
                 )
 
             if not topic or data is None:
@@ -243,6 +269,40 @@ class OutputProcess(FrigateProcess):
                 or not self.config.cameras[camera].enabled
                 or self.is_debug_replay_camera(camera)
             ):
+                continue
+
+            preview_recorder = preview_recorders[camera]
+            needs_preview = preview_recorder.needs_frame(
+                current_tracked_objects, motion_boxes, frame_time
+            )
+
+            manager = websocket_server.manager
+            with manager.lock:
+                websockets = list(manager.websockets.values())
+
+            needs_jsmpeg = any(
+                not ws.terminated
+                and ws.environ["PATH_INFO"].endswith(camera)
+                and ws_has_camera_access(ws, camera, self.config)
+                for ws in websockets
+            )
+            needs_birdseye = (
+                self.config.birdseye.enabled
+                and birdseye is not None
+                and (
+                    self.config.birdseye.restream
+                    or any(
+                        not ws.terminated
+                        and ws.environ["PATH_INFO"].endswith("birdseye")
+                        and ws_has_camera_access(ws, "birdseye", self.config)
+                        for ws in websockets
+                    )
+                )
+            )
+
+            if not (needs_preview or needs_jsmpeg or needs_birdseye):
+                preview_recorder.offline = False
+                preview_write_times[camera] = frame_time
                 continue
 
             frame = frame_manager.get_pinned(
@@ -266,39 +326,25 @@ class OutputProcess(FrigateProcess):
                 failed_frame_requests[camera] = 0
 
             # send frames for low fps recording
-            preview_recorders[camera].write_data(
-                current_tracked_objects, motion_boxes, frame_time, frame
-            )
+            if needs_preview:
+                preview_recorder.write_data(
+                    current_tracked_objects,
+                    motion_boxes,
+                    frame_time,
+                    frame,
+                    io_submit=preview_io_queue.put,
+                )
+            else:
+                preview_recorder.offline = False
             preview_write_times[camera] = frame_time
 
-            manager = websocket_server.manager
-            with manager.lock:
-                websockets = list(manager.websockets.values())
-
             # send camera frame to ffmpeg process if websockets are connected
-            if any(
-                not ws.terminated
-                and ws.environ["PATH_INFO"].endswith(camera)
-                and ws_has_camera_access(ws, camera, self.config)
-                for ws in websockets
-            ):
+            if needs_jsmpeg:
                 # write to the converter for the camera if clients are listening to the specific camera
                 jsmpeg_cameras[camera].write_frame(frame.tobytes())
 
             # send output data to birdseye if websocket is connected or restreaming
-            if (
-                self.config.birdseye.enabled
-                and birdseye is not None
-                and (
-                    self.config.birdseye.restream
-                    or any(
-                        not ws.terminated
-                        and ws.environ["PATH_INFO"].endswith("birdseye")
-                        and ws_has_camera_access(ws, "birdseye", self.config)
-                        for ws in websockets
-                    )
-                )
-            ):
+            if needs_birdseye and birdseye is not None:
                 birdseye.write_data(
                     camera,
                     current_tracked_objects,
@@ -307,6 +353,8 @@ class OutputProcess(FrigateProcess):
                     frame,
                 )
 
+        preview_io_queue.put(None)
+        preview_io_worker.join(timeout=10)
         move_preview_frames("clips")
 
         while True:

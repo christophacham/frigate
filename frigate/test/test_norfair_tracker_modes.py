@@ -46,7 +46,7 @@ class TestTrackerSelection(unittest.TestCase):
         camera_config = _config(enabled).cameras[CAMERA]
         tracker = NorfairTracker(camera_config, PTZMetrics())
         tracker.frame_manager = MagicMock()
-        tracker.frame_manager.get.return_value = np.zeros(
+        tracker.frame_manager.get_pinned.return_value = np.zeros(
             camera_config.frame_shape_yuv, dtype=np.uint8
         )
         tracker.ptz_motion_estimator = MagicMock()
@@ -73,7 +73,7 @@ class TestTrackerSelection(unittest.TestCase):
         default.update = MagicMock(wraps=default.update)
         tracker.update_frame_times("frame", self.frame_time)
         default.update.assert_not_called()
-        tracker.frame_manager.get.assert_not_called()
+        tracker.frame_manager.get_pinned.assert_not_called()
 
         self.run_frames(tracker, 1)
         default.update.assert_called_once()

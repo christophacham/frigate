@@ -75,7 +75,7 @@ class ReviewFlowTestCase(unittest.TestCase):
         maintainer.config_subscriber.check_for_updates.return_value = {}
         maintainer.detection_subscriber = MagicMock()
         maintainer.frame_manager = MagicMock()
-        maintainer.frame_manager.get.side_effect = lambda _name, shape, _t=None: (
+        maintainer.frame_manager.get_pinned.side_effect = lambda _name, shape, _t=None: (
             np.zeros(shape, np.uint8)
         )
         return maintainer
@@ -714,7 +714,10 @@ class TestReviewLifecycle(ReviewFlowTestCase):
         self.assertIsNotNone(new_detection["data"]["thumb_time"])
         self.assertIn(
             f"{CAMERA}_11",
-            [c.args[0] for c in self.maintainer.frame_manager.get.call_args_list],
+            [
+                c.args[0]
+                for c in self.maintainer.frame_manager.get_pinned.call_args_list
+            ],
         )
 
     def assert_force_end_publishes_pending_detection(self, topic: str) -> None:
@@ -805,7 +808,9 @@ class TestReviewLifecycle(ReviewFlowTestCase):
         self.assertEqual((end["start_time"], end["end_time"]), (5, 20))
         # the thumbnail is framed on both objects seen together, the bird
         # alone is fewer objects so it does not replace it
-        frames = [c.args[0] for c in self.maintainer.frame_manager.get.call_args_list]
+        frames = [
+            c.args[0] for c in self.maintainer.frame_manager.get_pinned.call_args_list
+        ]
         self.assertIn(f"{CAMERA}_5", frames)
         self.assertNotIn(f"{CAMERA}_20", frames)
 

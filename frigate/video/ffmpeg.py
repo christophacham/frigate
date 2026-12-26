@@ -1,6 +1,7 @@
 """Manages ffmpeg processes for camera frame capture."""
 
 import logging
+import math
 import queue
 import subprocess as sp
 import threading
@@ -98,17 +99,49 @@ def capture_frames(
         )
         return
 
+    # Read from ffmpeg into a private staging buffer so blocking pipe waits
+    # never hold LOCK_EX or invalidate a readable shared memory slot.
+    staging_buf = bytearray(frame_size)
+    last_frame_ts = 0.0
+
     while not stop_event.is_set():
         # CameraWatchdog applies enabled updates onto this same CameraConfig
         # before it stops ffmpeg. Do not subscribe here: it would be rebuilt per
         # ffmpeg restart and strand a pipe in the idle main process config PUB.
         if not config.enabled:
-            logger.debug(f"Stopping capture thread for disabled {config.name}")
+            logger.debug("Stopping capture thread for disabled %s", config.name)
             break
 
         fps.value = frame_rate.eps()
         skipped_fps.value = skipped_eps.eps()
+        # Stamp current_frame before blocking on ffmpeg so CameraWatchdog can
+        # detect a stalled pipe after 20s without a new read starting.
         current_frame.value = datetime.now().timestamp()
+
+        try:
+            if ffmpeg_process.stdout.readinto(staging_buf) != frame_size:
+                raise EOFError("incomplete frame")
+        except Exception:
+            if stop_event.is_set():
+                break
+
+            logger.error("%s: Unable to read frames from ffmpeg process", config.name)
+
+            if ffmpeg_process.poll() is not None:
+                logger.error(
+                    "%s: ffmpeg process is not running, exiting capture thread",
+                    config.name,
+                )
+                break
+
+            continue
+
+        frame_ts = datetime.now().timestamp()
+        if frame_ts <= last_frame_ts and (last_frame_ts - frame_ts) < 1.0:
+            frame_ts = math.nextafter(last_frame_ts, math.inf)
+        last_frame_ts = frame_ts
+        current_frame.value = frame_ts
+
         # Long-lived snapshots can pin several slots. Prefer any free slot
         # before replacing a pinned one, and never wait on a slow reader.
         try:
@@ -116,7 +149,7 @@ def capture_frames(
             for _ in range(shm_frame_count):
                 frame_name = f"{config.name}_frame{frame_index}"
                 # Leave the most recent delivery readable through the next
-                # pipe wait, even if thumbnails pin every other slot.
+                # write, even if thumbnails pin every other slot.
                 if frame_index != last_queued_index and frame_manager.lock_slot(
                     frame_name
                 ):
@@ -139,22 +172,8 @@ def capture_frames(
                     "%s: Frame buffer %s is unavailable", config.name, frame_name
                 )
                 return
-            if ffmpeg_process.stdout.readinto(frame_buffer) != frame_size:
-                raise EOFError("incomplete frame")
-            frame_times[frame_index] = current_frame.value
-        except Exception:
-            if stop_event.is_set():
-                break
-
-            logger.error(f"{config.name}: Unable to read frames from ffmpeg process.")
-
-            if ffmpeg_process.poll() is not None:
-                logger.error(
-                    f"{config.name}: ffmpeg process is not running. exiting capture thread..."
-                )
-                break
-
-            continue
+            frame_buffer[:] = staging_buf
+            frame_times[frame_index] = frame_ts
         finally:
             frame_manager.unlock_slot(frame_name)
 
@@ -163,9 +182,10 @@ def capture_frames(
         # don't lock the queue to check, just try since it should rarely be full
         try:
             # add to the queue
-            frame_queue.put((frame_name, current_frame.value), False)
+            frame_queue.put((frame_name, frame_ts), False)
         except queue.Full:
-            # nobody was told about this slot, so the next frame reuses it
+            # nobody was told about this slot, so invalidate and reuse it
+            frame_times[frame_index] = 0
             skipped_eps.update()
             continue
 
