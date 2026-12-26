@@ -364,9 +364,20 @@ class ONNXModelRunner(BaseModelRunner):
 
         return model_type == EnrichmentModelTypeEnum.jina_v2.value
 
-    def __init__(self, ort: ort.InferenceSession, model_type: str | None = None):
+    def __init__(
+        self,
+        ort: ort.InferenceSession,
+        model_type: str | None = None,
+        cuda_preprocessor: Any | None = None,
+        cuda_device_id: int | None = None,
+    ):
         self.ort = ort
         self.model_type = model_type
+        self._cuda_preprocessor = cuda_preprocessor
+        self._cuda_device_id = cuda_device_id
+        self._io_binding: ort.IOBinding | None = None
+        self._input_ortvalue: ort.OrtValue | None = None
+        self._extra_ortvalues: list[ort.OrtValue] = []
 
         # Thread lock to prevent concurrent inference (needed for JinaV2 which shares
         # one runner between text and vision embeddings called from different threads)
@@ -374,6 +385,59 @@ class ONNXModelRunner(BaseModelRunner):
             self._inference_lock = threading.Lock()
         else:
             self._inference_lock = None
+
+    @property
+    def cuda_preprocessor(self) -> Any | None:
+        """Return attached CUDA PTX preprocessor when running on CUDA EP."""
+        return self._cuda_preprocessor
+
+    def prepare_gpu_input(
+        self,
+        input_name: str,
+        shape: tuple[int, ...],
+        dtype: np.dtype[Any],
+        extra_inputs: dict[str, np.ndarray] | None = None,
+    ) -> int:
+        """Allocate and bind a persistent CUDA input OrtValue for direct GPU writes."""
+        if self._cuda_preprocessor is None or self._cuda_device_id is None:
+            raise RuntimeError("ONNXModelRunner has no attached CUDA preprocessor")
+
+        if self._input_ortvalue is not None:
+            return int(self._input_ortvalue.data_ptr())
+
+        self._io_binding = self.ort.io_binding()
+        self._input_ortvalue = ort.OrtValue.ortvalue_from_shape_and_type(
+            list(shape), dtype, "cuda", self._cuda_device_id
+        )
+        dev_ptr = int(self._input_ortvalue.data_ptr())
+        nbytes = int(np.prod(shape)) * np.dtype(dtype).itemsize
+        self._cuda_preprocessor.zero_device_buffer(dev_ptr, nbytes)
+        self._io_binding.bind_ortvalue_input(input_name, self._input_ortvalue)
+
+        self._extra_ortvalues.clear()
+        if extra_inputs:
+            for extra_name, extra_arr in extra_inputs.items():
+                extra_ov = ort.OrtValue.ortvalue_from_numpy(
+                    np.ascontiguousarray(extra_arr), "cuda", self._cuda_device_id
+                )
+                self._extra_ortvalues.append(extra_ov)
+                self._io_binding.bind_ortvalue_input(extra_name, extra_ov)
+
+        for output in self.ort.get_outputs():
+            self._io_binding.bind_output(output.name, "cuda", self._cuda_device_id)
+
+        return dev_ptr
+
+    def run_prepared(self) -> Any:
+        """Run inference directly against the bound GPU input OrtValue."""
+        assert self._io_binding is not None
+        if self._inference_lock:
+            with self._inference_lock:
+                self.ort.run_with_iobinding(self._io_binding)
+                return self._io_binding.copy_outputs_to_cpu()
+
+        self.ort.run_with_iobinding(self._io_binding)
+        return self._io_binding.copy_outputs_to_cpu()
 
     def get_input_names(self) -> list[str]:
         return [input.name for input in self.ort.get_inputs()]
@@ -432,14 +496,26 @@ class CudaGraphRunner(BaseModelRunner):
     # capture disabled first keeps those allocations outside of the capture.
     GRAPH_FREE_WARMUP_RUNS = 2
 
-    def __init__(self, session: ort.InferenceSession, cuda_device_id: int):
+    def __init__(
+        self,
+        session: ort.InferenceSession,
+        cuda_device_id: int,
+        cuda_preprocessor: Any | None = None,
+    ):
         self._session = session
         self._cuda_device_id = cuda_device_id
+        self._cuda_preprocessor = cuda_preprocessor
         self._prepared = False
         self._io_binding: ort.IOBinding | None = None
         self._input_name: str | None = None
         self._output_names: list[str] | None = None
         self._input_ortvalue: ort.OrtValue | None = None
+        self._run_options = ort.RunOptions()
+
+    @property
+    def cuda_preprocessor(self) -> Any | None:
+        """Return attached CUDA PTX preprocessor when sharing compute stream."""
+        return self._cuda_preprocessor
 
     def get_input_names(self) -> list[str]:
         """Get input names for the model."""
@@ -448,6 +524,15 @@ class CudaGraphRunner(BaseModelRunner):
     def get_input_width(self) -> int:
         """Get the input width of the model."""
         return self._session.get_inputs()[0].shape[3]
+
+    def _run_graph_free_warmup(self) -> None:
+        """Warm the CUDA arena outside graph capture."""
+        assert self._io_binding is not None
+        warmup_options = ort.RunOptions()
+        warmup_options.add_run_config_entry("gpu_graph_id", "-1")
+
+        for _ in range(self.GRAPH_FREE_WARMUP_RUNS):
+            self._session.run_with_iobinding(self._io_binding, warmup_options)
 
     def _prepare(self, input_name: str, tensor_input: np.ndarray) -> None:
         """Bind CUDA buffers and warm the session up with capture disabled."""
@@ -464,14 +549,45 @@ class CudaGraphRunner(BaseModelRunner):
             # Bind outputs to CUDA and allow ORT to allocate appropriately
             self._io_binding.bind_output(name, "cuda", self._cuda_device_id)
 
-        # gpu_graph_id -1 disables capture and replay for the run
-        warmup_options = ort.RunOptions()
-        warmup_options.add_run_config_entry("gpu_graph_id", "-1")
-
-        for _ in range(self.GRAPH_FREE_WARMUP_RUNS):
-            self._session.run_with_iobinding(self._io_binding, warmup_options)
-
+        self._run_graph_free_warmup()
         self._prepared = True
+
+    def prepare_gpu_input(
+        self,
+        input_name: str,
+        shape: tuple[int, ...],
+        dtype: np.dtype[Any],
+        extra_inputs: dict[str, np.ndarray] | None = None,
+    ) -> int:
+        """Allocate and bind the persistent CUDA input tensor for direct GPU writes."""
+        if self._prepared and self._input_ortvalue is not None:
+            return int(self._input_ortvalue.data_ptr())
+
+        self._io_binding = self._session.io_binding()
+        self._input_name = input_name
+        self._output_names = [o.name for o in self._session.get_outputs()]
+
+        self._input_ortvalue = ort.OrtValue.ortvalue_from_shape_and_type(
+            list(shape), dtype, "cuda", self._cuda_device_id
+        )
+        dev_ptr = int(self._input_ortvalue.data_ptr())
+        if self._cuda_preprocessor is not None:
+            nbytes = int(np.prod(shape)) * np.dtype(dtype).itemsize
+            self._cuda_preprocessor.zero_device_buffer(dev_ptr, nbytes)
+        self._io_binding.bind_ortvalue_input(self._input_name, self._input_ortvalue)
+
+        for name in self._output_names:
+            self._io_binding.bind_output(name, "cuda", self._cuda_device_id)
+
+        self._run_graph_free_warmup()
+        self._prepared = True
+        return dev_ptr
+
+    def run_prepared(self) -> Any:
+        """Replay the CUDA graph directly on the GPU-preprocessed input buffer."""
+        assert self._io_binding is not None
+        self._session.run_with_iobinding(self._io_binding, self._run_options)
+        return self._io_binding.copy_outputs_to_cpu()
 
     def run(self, input: dict[str, Any]):
         # Extract the single tensor input (assuming one input)
@@ -484,8 +600,7 @@ class CudaGraphRunner(BaseModelRunner):
             # Replay using updated input
             self._input_ortvalue.update_inplace(tensor_input)
 
-        ro = ort.RunOptions()
-        self._session.run_with_iobinding(self._io_binding, ro)
+        self._session.run_with_iobinding(self._io_binding, self._run_options)
         return self._io_binding.copy_outputs_to_cpu()
 
     @property
@@ -918,6 +1033,19 @@ def get_optimized_runner(
     if providers[0] in ("CUDAExecutionProvider", "TensorrtExecutionProvider"):
         enable_cuda_blocking_sync(options[0]["device_id"])
 
+    cuda_preprocessor = None
+    if providers[
+        0
+    ] == "CUDAExecutionProvider" and OpenVINOModelRunner.is_detection_model(model_type):
+        from frigate.object_detection.cuda_preprocess import create_cuda_preprocessor
+
+        cuda_preprocessor = create_cuda_preprocessor(options[0]["device_id"])
+        if cuda_preprocessor is not None:
+            options[0] = {
+                **options[0],
+                "user_compute_stream": str(cuda_preprocessor.stream_handle),
+            }
+
     if providers[0] == "CPUExecutionProvider":
         # In the default image, ONNXRuntime is used so we will only get CPUExecutionProvider
         # In other images we will get CUDA which is preferred over OpenVINO, while
@@ -938,31 +1066,51 @@ def get_optimized_runner(
             **options[0],
             "enable_cuda_graph": True,
         }
+        try:
+            session = ort.InferenceSession(
+                model_path,
+                providers=providers,
+                provider_options=options,
+            )
+        except Exception:
+            if cuda_preprocessor is not None:
+                cuda_preprocessor.close()
+            raise
         return _record_runner(
             model_path,
             model_type,
             CudaGraphRunner(
-                ort.InferenceSession(
-                    model_path,
-                    providers=providers,
-                    provider_options=options,
-                ),
+                session,
                 options[0]["device_id"],
+                cuda_preprocessor=cuda_preprocessor,
             ),
         )
+
+    try:
+        session = ort.InferenceSession(
+            model_path,
+            sess_options=get_ort_session_options(
+                model_type, cpu=providers[0] == "CPUExecutionProvider"
+            ),
+            providers=providers,
+            provider_options=options,
+        )
+    except Exception:
+        if cuda_preprocessor is not None:
+            cuda_preprocessor.close()
+        raise
 
     return _record_runner(
         model_path,
         model_type,
         ONNXModelRunner(
-            ort.InferenceSession(
-                model_path,
-                sess_options=get_ort_session_options(
-                    model_type, cpu=providers[0] == "CPUExecutionProvider"
-                ),
-                providers=providers,
-                provider_options=options,
-            ),
+            session,
             model_type=model_type,
+            cuda_preprocessor=cuda_preprocessor,
+            cuda_device_id=(
+                options[0]["device_id"]
+                if providers[0] == "CUDAExecutionProvider"
+                else None
+            ),
         ),
     )
