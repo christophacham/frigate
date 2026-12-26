@@ -18,7 +18,11 @@ import { useUserPersistence } from "@/hooks/use-user-persistence";
 import { useResizeObserver } from "@/hooks/resize-observer";
 import { DEFAULT_DRAWER_FEATURES, ExportMode } from "@/types/filter";
 import { FrigateConfig } from "@/types/frigateConfig";
-import { Preview } from "@/types/preview";
+import {
+  getPreviewForTimeRange,
+  useCameraPreviews,
+} from "@/hooks/use-camera-previews";
+import { useCameraFriendlyName } from "@/hooks/use-camera-friendly-name";
 import {
   MotionData,
   RecordingsSummary,
@@ -31,12 +35,14 @@ import {
 import { findChunkIndex, getChunkedTimeDay } from "@/utils/timelineUtil";
 import {
   MutableRefObject,
+  ReactNode,
   useCallback,
   useEffect,
   useMemo,
   useRef,
   useState,
 } from "react";
+import { useInView } from "framer-motion";
 import {
   isDesktop,
   isMobile,
@@ -77,7 +83,6 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from "@/components/ui/tooltip";
-import { CameraNameLabel } from "@/components/camera/FriendlyNameLabel";
 import { useAllowedCameras } from "@/hooks/use-allowed-cameras";
 import { DetailStreamProvider } from "@/context/detail-stream-context";
 import {
@@ -97,7 +102,7 @@ type RecordingViewProps = {
   reviewSummary?: ReviewSummary;
   timeRange: TimeRange;
   allCameras: string[];
-  allPreviews?: Preview[];
+  previewTimes: TimeRange;
   filter?: ReviewFilter;
   updateFilter: (newFilter: ReviewFilter) => void;
   refreshData?: () => void;
@@ -110,7 +115,7 @@ export function RecordingView({
   reviewSummary,
   timeRange,
   allCameras,
-  allPreviews,
+  previewTimes,
   filter,
   updateFilter,
   refreshData,
@@ -138,6 +143,7 @@ export function RecordingView({
     [allCameras, allowedCameras, config?.cameras],
   );
   const [mainCamera, setMainCamera] = useState(startCamera);
+  const [playbackStarted, setPlaybackStarted] = useState(false);
 
   const { data: recordingsSummary } = useSWR<RecordingsSummary>([
     "recordings/summary",
@@ -312,6 +318,34 @@ export function RecordingView({
   const wasScrubbingRef = useRef(false);
   const [currentTime, setCurrentTime] = useState<number>(startTime);
   const [playerTime, setPlayerTime] = useState(startTime);
+
+  // A drag before the first playing event needs only the selected camera
+  // and hour. Keep the rest of the preview traffic off the startup path.
+  const isScrubbing = scrubbing || selectingRange;
+  const previews = useCameraPreviews(
+    playbackStarted ? previewTimes : currentTimeRange,
+    {
+      camera:
+        playbackStarted && isDesktop && effectiveCameras.length > 1
+          ? "all"
+          : mainCamera,
+      fetchPreviews: playbackStarted || isScrubbing,
+      refreshOnHourRollover: true,
+    },
+  );
+  const mainPreviews = useMemo(() => {
+    if (playbackStarted) return previews ?? [];
+    if (!isScrubbing) return undefined;
+
+    // The API includes both endpoints. Keep clips touching the hour
+    // boundary out of the player's adjacent-hour prefetch.
+    const preview = getPreviewForTimeRange(
+      previews ?? [],
+      mainCamera,
+      currentTimeRange,
+    );
+    return preview ? [preview] : [];
+  }, [playbackStarted, isScrubbing, previews, mainCamera, currentTimeRange]);
 
   const updateSelectedSegment = useCallback(
     (currentTime: number) => {
@@ -543,7 +577,8 @@ export function RecordingView({
 
   const onSelectCamera = useCallback(
     (newCam: string) => {
-      if (allowedCameras.includes(newCam)) {
+      if (newCam !== mainCamera && allowedCameras.includes(newCam)) {
+        setPlaybackStarted(false);
         setMainCamera(newCam);
         setFullResolution({
           width: 0,
@@ -552,7 +587,7 @@ export function RecordingView({
         setPlaybackStart(currentTime);
       }
     },
-    [currentTime, allowedCameras],
+    [currentTime, allowedCameras, mainCamera],
   );
 
   // fullscreen
@@ -666,55 +701,6 @@ export function RecordingView({
     // we only want to update when the scroll size changes
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [previewRowRef.current?.scrollWidth, previewRowRef.current?.scrollHeight]);
-
-  // visibility listener for lazy loading
-
-  const [visiblePreviews, setVisiblePreviews] = useState<string[]>([]);
-  const visiblePreviewObserver = useRef<IntersectionObserver | null>(null);
-  useEffect(() => {
-    const visibleCameras = new Set<string>();
-    visiblePreviewObserver.current = new IntersectionObserver(
-      (entries) => {
-        entries.forEach((entry) => {
-          const camera = (entry.target as HTMLElement).dataset.camera;
-
-          if (!camera) {
-            return;
-          }
-
-          if (entry.isIntersecting) {
-            visibleCameras.add(camera);
-          } else {
-            visibleCameras.delete(camera);
-          }
-
-          setVisiblePreviews([...visibleCameras]);
-        });
-      },
-      { threshold: 0.1 },
-    );
-
-    return () => {
-      visiblePreviewObserver.current?.disconnect();
-    };
-  }, []);
-
-  const previewRef = useCallback(
-    (node: HTMLElement | null) => {
-      if (!visiblePreviewObserver.current) {
-        return;
-      }
-
-      try {
-        if (node) visiblePreviewObserver.current.observe(node);
-      } catch {
-        // no op
-      }
-    },
-    // we need to listen on the value of the ref
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [visiblePreviewObserver.current],
-  );
 
   const activeReviewItem = useMemo(() => {
     if (!config?.cameras?.[mainCamera].review.genai?.enabled_in_config) {
@@ -1040,7 +1026,8 @@ export function RecordingView({
                   className={grow}
                   camera={mainCamera}
                   timeRange={currentTimeRange}
-                  cameraPreviews={allPreviews ?? []}
+                  cameraPreviews={mainPreviews}
+                  onPlaying={() => setPlaybackStarted(true)}
                   startTimestamp={playbackStart}
                   hotKeys={
                     exportMode != "select" && debugReplayMode != "select"
@@ -1058,13 +1045,11 @@ export function RecordingView({
                   onSeekToTime={manuallySetCurrentTime}
                   onControllerReady={(controller) => {
                     mainControllerRef.current = controller;
+                    return () => {
+                      mainControllerRef.current = null;
+                    };
                   }}
-                  isScrubbing={
-                    scrubbing ||
-                    exportMode == "timeline" ||
-                    exportMode == "timeline_multi" ||
-                    debugReplayMode == "timeline"
-                  }
+                  isScrubbing={isScrubbing}
                   supportsFullscreen={supportsFullScreen}
                   setFullResolution={setFullResolution}
                   toggleFullscreen={toggleFullscreen}
@@ -1092,37 +1077,32 @@ export function RecordingView({
                     }
 
                     return (
-                      <Tooltip key={cam}>
-                        <TooltipTrigger asChild>
-                          <div
-                            className={
-                              mainCameraAspect == "tall" ? "w-full" : "h-full"
-                            }
-                            style={{
-                              aspectRatio: getCameraAspect(cam),
+                      <CameraPreviewButton
+                        key={cam}
+                        camera={cam}
+                        className={
+                          mainCameraAspect == "tall" ? "w-full" : "h-full"
+                        }
+                        aspectRatio={getCameraAspect(cam)}
+                        onClick={() => onSelectCamera(cam)}
+                      >
+                        {playbackStarted && (
+                          <PreviewPlayer
+                            className="size-full"
+                            camera={cam}
+                            timeRange={currentTimeRange}
+                            cameraPreviews={previews ?? []}
+                            startTime={currentTime}
+                            isScrubbing={scrubbing}
+                            onControllerReady={(controller) => {
+                              previewRefs.current[cam] = controller;
+                              return () => {
+                                delete previewRefs.current[cam];
+                              };
                             }}
-                          >
-                            <PreviewPlayer
-                              previewRef={previewRef}
-                              className="size-full"
-                              camera={cam}
-                              timeRange={currentTimeRange}
-                              cameraPreviews={allPreviews ?? []}
-                              startTime={startTime}
-                              isScrubbing={scrubbing}
-                              isVisible={visiblePreviews.includes(cam)}
-                              onControllerReady={(controller) => {
-                                previewRefs.current[cam] = controller;
-                                controller.scrubToTimestamp(startTime);
-                              }}
-                              onClick={() => onSelectCamera(cam)}
-                            />
-                          </div>
-                        </TooltipTrigger>
-                        <TooltipContent className="smart-capitalize">
-                          <CameraNameLabel camera={cam} />
-                        </TooltipContent>
-                      </Tooltip>
+                          />
+                        )}
+                      </CameraPreviewButton>
                     );
                   })}
                   <div className="w-2" />
@@ -1164,6 +1144,46 @@ export function RecordingView({
         </div>
       </div>
     </DetailStreamProvider>
+  );
+}
+
+function CameraPreviewButton({
+  camera,
+  aspectRatio,
+  className,
+  onClick,
+  children,
+}: {
+  camera: string;
+  aspectRatio?: number;
+  className: string;
+  onClick: () => void;
+  children: ReactNode;
+}) {
+  const name = useCameraFriendlyName(camera);
+  const ref = useRef<HTMLButtonElement>(null);
+  const visible = useInView(ref, { amount: 0.1 });
+
+  // Observe the switch button so offscreen cameras mount neither the
+  // hourly video nor the current hour's frame pack.
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <button
+          ref={ref}
+          aria-label={name}
+          className={cn(
+            "shrink-0 rounded-lg bg-background_alt text-sm smart-capitalize md:rounded-2xl",
+            className,
+          )}
+          style={{ aspectRatio }}
+          onClick={onClick}
+        >
+          {visible && children ? children : name}
+        </button>
+      </TooltipTrigger>
+      <TooltipContent className="smart-capitalize">{name}</TooltipContent>
+    </Tooltip>
   );
 }
 

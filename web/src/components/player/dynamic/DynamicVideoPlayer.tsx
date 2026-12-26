@@ -2,6 +2,7 @@ import {
   ReactNode,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -54,13 +55,16 @@ type DynamicVideoPlayerProps = {
   className?: string;
   camera: string;
   timeRange: TimeRange;
-  cameraPreviews: Preview[];
+  cameraPreviews?: Preview[];
   startTimestamp?: number;
   isScrubbing: boolean;
   hotKeys: boolean;
   supportsFullscreen: boolean;
   fullscreen: boolean;
-  onControllerReady: (controller: DynamicVideoController) => void;
+  onControllerReady: (
+    controller: DynamicVideoController,
+  ) => void | (() => void);
+  onPlaying?: () => void;
   onTimestampUpdate?: (timestamp: number) => void;
   onClipEnded?: () => void;
   onClipPrevious?: (diff: number) => void;
@@ -86,6 +90,7 @@ export default function DynamicVideoPlayer({
   supportsFullscreen,
   fullscreen,
   onControllerReady,
+  onPlaying,
   onTimestampUpdate,
   onClipEnded,
   onClipPrevious,
@@ -112,18 +117,27 @@ export default function DynamicVideoPlayer({
 
   const playerRef = useRef<HTMLVideoElement | null>(null);
   const hlsInstanceRef = useRef<Hls | undefined>(undefined);
-  const [previewController, setPreviewController] =
-    useState<PreviewController | null>(null);
+  const previewController = useRef<PreviewController | null>(null);
   const [noRecording, setNoRecording] = useState(false);
-  const controller = useMemo(() => {
-    if (!config || !playerRef.current || !previewController) {
-      return undefined;
+
+  // Don't set source until recordings load - we need accurate startPosition
+  // to avoid hls.js clamping to video end when startPosition exceeds duration
+  const [source, setSource] = useState<HlsSource | undefined>(undefined);
+  const hasSource = !!source;
+
+  // Bind playback as soon as the HLS element mounts. A preview can arrive
+  // later, change at an hour boundary, or be missing altogether.
+  const [controller, setController] = useState<DynamicVideoController>();
+  useLayoutEffect(() => {
+    if (!config || !playerRef.current) {
+      setController(undefined);
+      return;
     }
 
-    return new DynamicVideoController(
+    const controller = new DynamicVideoController(
       camera,
       playerRef.current,
-      previewController,
+      () => previewController.current,
       (config.cameras[camera]?.detect?.annotation_offset || 0) / 1000,
       isScrubbing ? "scrubbing" : "playback",
       setNoRecording,
@@ -136,24 +150,15 @@ export default function DynamicVideoPlayer({
         }
       },
     );
-    // we only want to fire once when players are ready
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [camera, config, playerRef.current, previewController]);
-
-  useEffect(() => {
-    if (!controller) {
-      return;
-    }
-
-    onControllerReady(controller);
-
+    setController(controller);
+    const unregister = onControllerReady(controller);
     return () => {
+      unregister?.();
       controller.dispose();
     };
-
-    // we only want to fire once when players are ready
+    // A playlist swap reuses the same video element and controller.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [controller]);
+  }, [camera, config, hasSource]);
 
   // initial state
 
@@ -161,10 +166,6 @@ export default function DynamicVideoPlayer({
   const [isBuffering, setIsBuffering] = useState(false);
   const loadingTimeoutRef = useRef<NodeJS.Timeout | undefined>(undefined);
   const prevCameraRef = useRef(camera);
-
-  // Don't set source until recordings load - we need accurate startPosition
-  // to avoid hls.js clamping to video end when startPosition exceeds duration
-  const [source, setSource] = useState<HlsSource | undefined>(undefined);
 
   // start at correct time
 
@@ -836,6 +837,10 @@ export default function DynamicVideoPlayer({
     [onClipEnded, controller, recordings],
   );
 
+  const showPreview =
+    !!cameraPreviews &&
+    (isScrubbing || isLoading || releaseHold || isSeekingUnbuffered);
+
   return (
     <>
       {source && (
@@ -843,9 +848,7 @@ export default function DynamicVideoPlayer({
           videoRef={playerRef}
           hlsInstanceRef={hlsInstanceRef}
           containerRef={containerRef}
-          visible={
-            !(isScrubbing || isLoading || releaseHold || isSeekingUnbuffered)
-          }
+          visible={!showPreview}
           currentSource={source}
           hotKeys={hotKeys}
           supportsFullscreen={supportsFullscreen}
@@ -863,6 +866,9 @@ export default function DynamicVideoPlayer({
           onPlaying={() => {
             if (isScrubbing) {
               playerRef.current?.pause();
+            } else {
+              setIsLoading(false);
+              onPlaying?.();
             }
 
             if (loadingTimeoutRef.current) {
@@ -898,22 +904,22 @@ export default function DynamicVideoPlayer({
           transformedOverlay={transformedOverlay}
         />
       )}
-      <PreviewPlayer
-        className={cn(
-          className,
-          isScrubbing || isLoading || releaseHold || isSeekingUnbuffered
-            ? "visible"
-            : "hidden",
-        )}
-        camera={camera}
-        timeRange={timeRange}
-        cameraPreviews={cameraPreviews}
-        startTime={startTimestamp}
-        isScrubbing={isScrubbing}
-        onControllerReady={(previewController) =>
-          setPreviewController(previewController)
-        }
-      />
+      {cameraPreviews && (
+        <PreviewPlayer
+          className={cn(className, showPreview ? "visible" : "hidden")}
+          camera={camera}
+          timeRange={timeRange}
+          cameraPreviews={cameraPreviews}
+          startTime={isScrubbing ? currentTime : startTimestamp}
+          isScrubbing={isScrubbing}
+          onControllerReady={(preview) => {
+            previewController.current = preview;
+            return () => {
+              previewController.current = null;
+            };
+          }}
+        />
+      )}
       {!isScrubbing && (isLoading || isBuffering) && !noRecording && (
         <ActivityIndicator className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2" />
       )}

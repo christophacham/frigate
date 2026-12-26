@@ -16,6 +16,25 @@
 
 import type { Page } from "@playwright/test";
 
+/** Give History a playable timeline around the requested timestamp. */
+export async function mockRecordingCoverage(page: Page, target: number) {
+  const span = {
+    start_time: target - 5,
+    end_time: target + 10,
+    duration: 15000,
+  };
+  await page.route("**/api/*/recordings/coverage**", (route) =>
+    route.fulfill({
+      json: {
+        spans: [{ ...span, streams: ["main"] }],
+        streams: {},
+        codecs_compatible: true,
+        timelines: { auto: [span] },
+      },
+    }),
+  );
+}
+
 /** Return an empty array for the matched endpoint. */
 export async function mockEmpty(
   page: Page,

@@ -9,6 +9,7 @@
 
 import { test, expect } from "../fixtures/frigate-test";
 import { PLACEHOLDER_PNG } from "../helpers/api-mocker";
+import { mockRecordingCoverage } from "../helpers/mock-overrides";
 
 const HOUR_START = Date.UTC(2026, 8, 1, 10, 0, 0) / 1000;
 const HOUR_END = Date.UTC(2026, 8, 1, 11, 0, 0) / 1000;
@@ -56,6 +57,7 @@ async function openAtRollover(frigateApp: {
 }) {
   await frigateApp.page.clock.install({ time: JUST_BEFORE_ROLLOVER });
   await frigateApp.installDefaults({ reviews: [review] });
+  await mockRecordingCoverage(frigateApp.page, REVIEW_START);
 
   let hourRolled = false;
 
@@ -80,6 +82,8 @@ async function openAtRollover(frigateApp: {
   );
 
   await frigateApp.goto("/review?id=review-rollover-001");
+  // The mock playlist has no media to fire the recording's playing event.
+  await frigateApp.page.locator("video").dispatchEvent("playing");
 
   return async () => {
     hourRolled = true;
