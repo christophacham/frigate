@@ -24,7 +24,9 @@ from frigate.video.ffmpeg import capture_frames
 
 def _fake_shm(size: int) -> SimpleNamespace:
     """A minimal stand-in for UntrackedSharedMemory with .size and .buf."""
-    return SimpleNamespace(size=size, buf=bytearray(size), close=lambda: None)
+    return SimpleNamespace(
+        size=size, buf=bytearray(size), close=lambda: None, unlinked=False
+    )
 
 
 class TestSharedMemoryFrameManagerGet(unittest.TestCase):
