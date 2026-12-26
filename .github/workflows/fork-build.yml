@@ -161,6 +161,7 @@ jobs:
               frigate.test.test_stationary_classifier \
               frigate.test.test_ffmpeg_presets \
               frigate.test.test_detection_runners \
+              frigate.test.test_cuda_preprocess \
               frigate.test.test_prune_cuda_fatbins \
               frigate.test.test_audio_transcription_genai \
               frigate.test.test_face_detector \

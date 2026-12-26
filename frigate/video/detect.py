@@ -157,11 +157,25 @@ def detect(
     region,
     objects_to_track,
     object_filters,
+    frame_name: str | None = None,
+    frame_shape: tuple[int, int] | None = None,
+    frame_time: float | None = None,
 ):
-    tensor_input = create_tensor_input(frame, model_config, region)
+    yuv_offload = getattr(object_detector, "yuv_offload_enabled", None)
+    if (
+        frame_name is not None
+        and frame_shape is not None
+        and callable(yuv_offload)
+        and yuv_offload()
+    ):
+        region_detections = object_detector.detect_yuv(
+            frame_name, frame_shape, region, frame_time=frame_time
+        )
+    else:
+        tensor_input = create_tensor_input(frame, model_config, region)
+        region_detections = object_detector.detect(tensor_input)
 
     detections = []
-    region_detections = object_detector.detect(tensor_input)
     for d in region_detections:
         box = d[2]
         size = region[2] - region[0]
@@ -454,6 +468,9 @@ def process_frames(
                         region,
                         camera_config.objects.track,
                         camera_config.objects.filters,
+                        frame_name=frame_name,
+                        frame_shape=frame_shape,
+                        frame_time=frame_time,
                     )
                 )
 

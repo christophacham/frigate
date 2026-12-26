@@ -11,7 +11,7 @@ import subprocess as sp
 import tempfile
 import threading
 from abc import ABC, abstractmethod
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from multiprocessing import resource_tracker as _mprt
 from multiprocessing import shared_memory as _mpshm
 from string import printable
@@ -695,19 +695,28 @@ def yuv_crop_and_resize(frame, region, height=None):
     # make sure the size is a multiple of 4
     # TODO: this should be based on the size after resize now
     size = (region[3] - region[1]) // 4 * 4
-    yuv_cropped_frame = np.zeros((size + size // 2, size), np.uint8)
-    # fill in black
-    yuv_cropped_frame[:] = 128
-    yuv_cropped_frame[0:size, 0:size] = 16
+    yuv_cropped_frame = np.empty((size + size // 2, size), np.uint8)
+
+    y_crop_w = y[2] - y[0]
+    y_crop_h = y[3] - y[1]
+    uv_crop_width = u1[2] - u1[0]
+    uv_crop_height = u1[3] - u1[1]
+
+    # Skip background fill when the crop covers the entire output region
+    if not (
+        y_channel_x_offset == 0
+        and y_channel_y_offset == 0
+        and y_crop_w == size
+        and y_crop_h == size
+    ):
+        yuv_cropped_frame[0:size, :] = 16
+        yuv_cropped_frame[size:, :] = 128
 
     # copy the y channel
     yuv_cropped_frame[
-        y_channel_y_offset : y_channel_y_offset + y[3] - y[1],
-        y_channel_x_offset : y_channel_x_offset + y[2] - y[0],
+        y_channel_y_offset : y_channel_y_offset + y_crop_h,
+        y_channel_x_offset : y_channel_x_offset + y_crop_w,
     ] = frame[y[1] : y[3], y[0] : y[2]]
-
-    uv_crop_width = u1[2] - u1[0]
-    uv_crop_height = u1[3] - u1[1]
 
     # copy u1
     yuv_cropped_frame[
@@ -758,31 +767,25 @@ def yuv_to_3_channel_yuv(yuv_frame):
 
     y_count = height * width
     uv_count = y_count // 4
+    uv_shape = (height // 2, width // 2)
 
     # copy the y_channel
     all_yuv_data[:, :, 0] = yuv_data[0:y_count].reshape((height, width))
-    # copy the u channel doubling each dimension
-    all_yuv_data[:, :, 1] = np.repeat(
-        np.reshape(
-            np.repeat(yuv_data[y_count : y_count + uv_count], repeats=2, axis=0),
-            (height // 2, width),
-        ),
-        repeats=2,
-        axis=0,
+
+    # upsample U and V 2x2 directly into the output tensor without temporaries
+    u_plane = yuv_data[y_count : y_count + uv_count].reshape(uv_shape)
+    all_yuv_data[0::2, 0::2, 1] = u_plane
+    all_yuv_data[0::2, 1::2, 1] = u_plane
+    all_yuv_data[1::2, 0::2, 1] = u_plane
+    all_yuv_data[1::2, 1::2, 1] = u_plane
+
+    v_plane = yuv_data[y_count + uv_count : y_count + uv_count + uv_count].reshape(
+        uv_shape
     )
-    # copy the v channel doubling each dimension
-    all_yuv_data[:, :, 2] = np.repeat(
-        np.reshape(
-            np.repeat(
-                yuv_data[y_count + uv_count : y_count + uv_count + uv_count],
-                repeats=2,
-                axis=0,
-            ),
-            (height // 2, width),
-        ),
-        repeats=2,
-        axis=0,
-    )
+    all_yuv_data[0::2, 0::2, 2] = v_plane
+    all_yuv_data[0::2, 1::2, 2] = v_plane
+    all_yuv_data[1::2, 0::2, 2] = v_plane
+    all_yuv_data[1::2, 1::2, 2] = v_plane
 
     return all_yuv_data
 
@@ -1091,8 +1094,16 @@ class PinnedFrame(mmap.mmap):
 
 
 class SharedMemoryFrameManager(FrameManager):
-    def __init__(self):
+    def __init__(self, on_close: Callable[[str], None] | None = None):
         self.shm_store: dict[str, UntrackedSharedMemory] = {}
+        self._on_close = on_close
+
+    def _notify_close(self, name: str) -> None:
+        if self._on_close is not None:
+            try:
+                self._on_close(name)
+            except Exception:
+                pass
 
     def create(self, name: str, size) -> AnyStr:
         try:
@@ -1241,6 +1252,7 @@ class SharedMemoryFrameManager(FrameManager):
             shm = self.shm_store.get(name)
             if shm is not None and (shm.size != required or shm.unlinked):
                 # stale cached ref from a same-name recreate — drop and reopen
+                self._notify_close(name)
                 try:
                     shm.close()
                 except Exception:
@@ -1263,6 +1275,7 @@ class SharedMemoryFrameManager(FrameManager):
 
     def close(self, name: str):
         if name in self.shm_store:
+            self._notify_close(name)
             self.shm_store[name].close()
             del self.shm_store[name]
 
@@ -1276,6 +1289,7 @@ class SharedMemoryFrameManager(FrameManager):
 
     def delete(self, name: str):
         if name in self.shm_store:
+            self._notify_close(name)
             self.shm_store[name].close()
 
             try:
@@ -1293,7 +1307,8 @@ class SharedMemoryFrameManager(FrameManager):
                 pass
 
     def cleanup(self) -> None:
-        for shm in self.shm_store.values():
+        for name, shm in list(self.shm_store.items()):
+            self._notify_close(name)
             shm.close()
 
             try:

@@ -1,17 +1,22 @@
 import logging
-from typing import Literal
+from typing import Any, Literal
 
 import numpy as np
 from pydantic import ConfigDict, Field
 
 from frigate.detectors.detection_api import DetectionApi
-from frigate.detectors.detection_runners import get_optimized_runner
+from frigate.detectors.detection_runners import (
+    CudaGraphRunner,
+    ONNXModelRunner,
+    get_optimized_runner,
+)
 from frigate.detectors.detector_config import (
     BaseDetectorConfig,
     InputDTypeEnum,
     InputTensorEnum,
     ModelTypeEnum,
 )
+from frigate.object_detection.cuda_preprocess import model_output_spec
 from frigate.util.model import (
     post_process_dfine,
     post_process_rfdetr,
@@ -54,12 +59,41 @@ class ONNXDetector(DetectionApi):
             model_type=detector_config.model.model_type,
         )
 
+        self._model_config = detector_config.model
         self.onnx_model_type = detector_config.model.model_type
         self.onnx_model_px = detector_config.model.input_pixel_format
         self.onnx_model_shape = detector_config.model.input_tensor
+        self._input_name = (
+            "images"
+            if self.onnx_model_type == ModelTypeEnum.dfine
+            else self.runner.get_input_names()[0]
+        )
 
         if self.onnx_model_type == ModelTypeEnum.yolox:
             self.calculate_grids_strides()
+
+        self._cuda_preprocessor = getattr(self.runner, "cuda_preprocessor", None)
+        self._gpu_input_ptr = 0
+        self.input_transform_offload = False
+        self.yuv_preprocess_offload = False
+        self._expected_hwc_shape = (1, self.height, self.width, 3)
+
+        if self._cuda_preprocessor is not None and isinstance(
+            self.runner, (CudaGraphRunner, ONNXModelRunner)
+        ):
+            shape, dtype = model_output_spec(self._model_config)
+            extra_inputs: dict[str, np.ndarray] | None = None
+            if self.onnx_model_type == ModelTypeEnum.dfine:
+                extra_inputs = {
+                    "orig_target_sizes": np.array(
+                        [[self.height, self.width]], dtype=np.int64
+                    )
+                }
+            self._gpu_input_ptr = self.runner.prepare_gpu_input(
+                self._input_name, shape, dtype, extra_inputs=extra_inputs
+            )
+            self.input_transform_offload = True
+            self.yuv_preprocess_offload = True
 
         self._warmup(detector_config)
         logger.info(f"ONNX: {path} loaded")
@@ -73,6 +107,13 @@ class ONNXDetector(DetectionApi):
         (during detector creation) keeps the watchdog start_time at 0.0 so the
         process won't be killed.
         """
+        logger.info("ONNX: warming up detector (may take a while on first run)...")
+
+        if self._cuda_preprocessor is not None and self._gpu_input_ptr:
+            assert isinstance(self.runner, (CudaGraphRunner, ONNXModelRunner))
+            self.runner.run_prepared()
+            return
+
         if detector_config.model.input_tensor == InputTensorEnum.nchw:
             shape = (1, 3, detector_config.model.height, detector_config.model.width)
         else:
@@ -86,27 +127,14 @@ class ONNXDetector(DetectionApi):
         else:
             dtype = np.uint8
 
-        logger.info("ONNX: warming up detector (may take a while on first run)...")
         self.detect_raw(np.zeros(shape, dtype=dtype))
 
-    def detect_raw(self, tensor_input: np.ndarray):
+    def _postprocess(self, tensor_output: Any) -> np.ndarray:
         if self.onnx_model_type == ModelTypeEnum.dfine:
-            tensor_output = self.runner.run(
-                {
-                    "images": tensor_input,
-                    "orig_target_sizes": np.array(
-                        [[self.height, self.width]], dtype=np.int64
-                    ),
-                }
-            )
             return post_process_dfine(tensor_output, self.width, self.height)
-
-        model_input_name = self.runner.get_input_names()[0]
-        tensor_output = self.runner.run({model_input_name: tensor_input})
-
         if self.onnx_model_type == ModelTypeEnum.rfdetr:
             return post_process_rfdetr(tensor_output)
-        elif self.onnx_model_type == ModelTypeEnum.yolonas:
+        if self.onnx_model_type == ModelTypeEnum.yolonas:
             predictions = tensor_output[0]
 
             detections = np.zeros((20, 6), np.float32)
@@ -127,9 +155,9 @@ class ONNXDetector(DetectionApi):
                     x_max / self.width,
                 ]
             return detections
-        elif self.onnx_model_type == ModelTypeEnum.yologeneric:
+        if self.onnx_model_type == ModelTypeEnum.yologeneric:
             return post_process_yolo(tensor_output, self.width, self.height)
-        elif self.onnx_model_type == ModelTypeEnum.yolox:
+        if self.onnx_model_type == ModelTypeEnum.yolox:
             return post_process_yolox(
                 tensor_output[0],
                 self.width,
@@ -137,7 +165,66 @@ class ONNXDetector(DetectionApi):
                 self.grids,
                 self.expanded_strides,
             )
-        else:
-            raise Exception(
-                f"{self.onnx_model_type} is currently not supported for onnx. See the docs for more info on supported models."
+        raise Exception(
+            f"{self.onnx_model_type} is currently not supported for onnx. See the docs for more info on supported models."
+        )
+
+    def detect_yuv(
+        self,
+        frame: np.ndarray,
+        region: tuple[int, int, int, int] | list[int],
+        frame_name: str | None = None,
+    ) -> np.ndarray:
+        """Preprocess a raw I420 YUV region on GPU and run inference."""
+        assert self._cuda_preprocessor is not None
+        assert isinstance(self.runner, (CudaGraphRunner, ONNXModelRunner))
+        self._cuda_preprocessor.preprocess_yuv_to_device(
+            frame,
+            region,
+            self._gpu_input_ptr,
+            self._model_config,
+            shm_key=frame_name,
+        )
+        tensor_output = self.runner.run_prepared()
+        return self._postprocess(tensor_output)
+
+    def unregister_shm(self, shm_key: str) -> None:
+        """Unregister a pinned SHM mapping before the frame manager closes it."""
+        if self._cuda_preprocessor is not None:
+            self._cuda_preprocessor.unregister_shm(shm_key)
+
+    def close(self) -> None:
+        """Release CUDA preprocessing resources."""
+        if self._cuda_preprocessor is not None:
+            self._cuda_preprocessor.close()
+
+    def detect_raw(self, tensor_input: np.ndarray):
+        if (
+            self._cuda_preprocessor is not None
+            and self._gpu_input_ptr
+            and isinstance(tensor_input, np.ndarray)
+            and tensor_input.dtype == np.uint8
+            and tensor_input.shape == self._expected_hwc_shape
+        ):
+            assert isinstance(self.runner, (CudaGraphRunner, ONNXModelRunner))
+            self._cuda_preprocessor.preprocess_hwc_u8_to_device(
+                tensor_input,
+                self._gpu_input_ptr,
+                self._model_config,
             )
+            tensor_output = self.runner.run_prepared()
+            return self._postprocess(tensor_output)
+
+        if self.onnx_model_type == ModelTypeEnum.dfine:
+            tensor_output = self.runner.run(
+                {
+                    "images": tensor_input,
+                    "orig_target_sizes": np.array(
+                        [[self.height, self.width]], dtype=np.int64
+                    ),
+                }
+            )
+            return self._postprocess(tensor_output)
+
+        tensor_output = self.runner.run({self._input_name: tensor_input})
+        return self._postprocess(tensor_output)
