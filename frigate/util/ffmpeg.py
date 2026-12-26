@@ -61,12 +61,13 @@ def start_or_restart_ffmpeg(
             start_new_session=True,
         )
     else:
+        # BufferedReader.readinto streams large reads directly to the
+        # frame slot when the destination exceeds its default buffer.
         process = sp.Popen(
             ffmpeg_cmd,
             stdout=sp.PIPE,
             stderr=logpipe,
             stdin=sp.DEVNULL,
-            bufsize=frame_size * 10,
             start_new_session=True,
         )
     return process

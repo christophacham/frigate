@@ -7,6 +7,7 @@ import subprocess as sp
 import threading
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
+from enum import IntEnum
 from multiprocessing import resource_tracker as _mprt
 from multiprocessing import shared_memory as _mpshm
 from string import printable
@@ -1015,6 +1016,19 @@ def clipped(obj, frame_shape):
         return False
 
 
+class FrameReader(IntEnum):
+    """Ordered video subscribers, each with one writer in the camera ledger."""
+
+    output = 0
+    review = 1
+    embeddings = 2
+
+
+def frame_ledger_size(slots: int) -> int:
+    """Reserve a timestamp per frame and a cursor per subscriber."""
+    return (max(1, slots) + len(FrameReader)) * 8
+
+
 class FrameManager(ABC):
     @abstractmethod
     def create(self, name: str, size: int) -> AnyStr:
@@ -1032,6 +1046,10 @@ class FrameManager(ABC):
 
     @abstractmethod
     def frame_times(self, camera: str) -> np.ndarray | None:
+        pass
+
+    @abstractmethod
+    def frame_readers(self, camera: str) -> np.ndarray | None:
         pass
 
     @abstractmethod
@@ -1124,14 +1142,29 @@ class SharedMemoryFrameManager(FrameManager):
             logger.info(f"the file {name} not found")
             return None
 
-    def frame_times(self, camera: str) -> np.ndarray | None:
-        """Per-slot write times for a camera's frame ring, stamped by capture."""
+    def _ledger(self, camera: str) -> np.ndarray | None:
         buf = self.write(f"{camera}_frame_times")
 
-        if buf is None:
+        if buf is None or len(buf) < frame_ledger_size(1):
             return None
 
         return np.ndarray((len(buf) // 8,), dtype=np.float64, buffer=buf)
+
+    def frame_times(self, camera: str) -> np.ndarray | None:
+        """Per-slot write times for a camera's frame ring, stamped by capture."""
+        ledger = self._ledger(camera)
+        return None if ledger is None else ledger[: -len(FrameReader)]
+
+    def frame_readers(self, camera: str) -> np.ndarray | None:
+        """Return the video subscriber cursors at the end of the ledger."""
+        ledger = self._ledger(camera)
+        return None if ledger is None else ledger[-len(FrameReader) :]
+
+    def reading(self, camera: str, reader: FrameReader, frame_time: float) -> None:
+        """Release frames preceding this one on the subscriber's ordered feed."""
+        readers = self.frame_readers(camera)
+        if readers is not None:
+            readers[reader] = frame_time
 
     def _holds(self, name: str, frame_time: float) -> bool:
         camera, _, index = name.rpartition("_frame")

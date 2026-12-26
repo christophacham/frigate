@@ -116,6 +116,8 @@ class TestProcessFrameUpdatesCustomStateGating(unittest.TestCase):
         camera_config.frame_shape_yuv = (1080, 1920)
         maintainer.config.cameras = {"front": camera_config}
         maintainer.config.classification.custom = custom_models
+        maintainer.event_subscriber = MagicMock()
+        maintainer.event_subscriber.socket.poll.return_value = 0
         maintainer.detection_subscriber = MagicMock()
         maintainer.detection_subscriber.check_for_update.return_value = (
             "detection",

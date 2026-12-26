@@ -33,7 +33,11 @@ from frigate.output.birdseye import Birdseye
 from frigate.output.camera import JsmpegCamera
 from frigate.output.preview import PreviewRecorder
 from frigate.output.ws_auth import ws_has_camera_access
-from frigate.util.image import SharedMemoryFrameManager, get_blank_yuv_frame
+from frigate.util.image import (
+    FrameReader,
+    SharedMemoryFrameManager,
+    get_blank_yuv_frame,
+)
 from frigate.util.process import FrigateProcess
 
 logger = logging.getLogger(__name__)
@@ -259,6 +263,7 @@ class OutputProcess(FrigateProcess):
             ):
                 continue
 
+            frame_manager.reading(camera, FrameReader.output, frame_time)
             frame = frame_manager.get(
                 frame_name, self.config.cameras[camera].frame_shape_yuv, frame_time
             )

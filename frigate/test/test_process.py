@@ -1,3 +1,4 @@
+import gc
 import multiprocessing as mp
 import os
 import sys
@@ -20,7 +21,9 @@ class EnvReportingProcess(FrigateProcess):
 
     def run(self) -> None:
         self.pre_run_setup()
-        self.result_queue.put(os.environ.get(ENV_KEY))
+        self.result_queue.put(
+            (os.environ.get(ENV_KEY), gc.get_freeze_count() > 0, gc.isenabled())
+        )
 
 
 def _run_main_and_report(result_queue) -> None:
@@ -29,6 +32,7 @@ def _run_main_and_report(result_queue) -> None:
     Runs in a fresh interpreter so no earlier test has started the forkserver.
     """
     mp.set_start_method("forkserver", force=True)
+    mp.set_forkserver_preload(["frigate.forkserver"])
 
     def load(**kwargs):
         os.environ[ENV_KEY] = "applied"
@@ -68,7 +72,7 @@ class TestWorkerEnvironment(unittest.TestCase):
         runner.start()
 
         try:
-            self.assertEqual(result_queue.get(timeout=60), "applied")
+            self.assertEqual(result_queue.get(timeout=60), ("applied", True, True))
         finally:
             runner.join(timeout=10)
 

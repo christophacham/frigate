@@ -3,6 +3,7 @@ import unittest
 import numpy as np
 
 from frigate.config.camera.motion import MotionConfig
+from frigate.config.config import RuntimeMotionConfig
 from frigate.motion.improved_motion import ImprovedMotionDetector
 
 
@@ -41,6 +42,26 @@ class TestImprovedMotionDetector(unittest.TestCase):
             (self.frame_shape[0], self.frame_shape[1]), dtype=np.uint8
         )
         self.detector.detect(base_frame)
+
+    def test_mask_toggle_restores_motion_after_unmasking(self):
+        detector = ImprovedMotionDetector(
+            self.frame_shape,
+            RuntimeMotionConfig(frame_shape=self.frame_shape, improve_contrast=False),
+            fps=5,
+        )
+        self.assertIsNone(detector.mask)
+        detector.config = RuntimeMotionConfig(
+            frame_shape=self.frame_shape,
+            improve_contrast=False,
+            mask={"top": {"coordinates": "0,0,1,0,1,0.6,0,0.6"}},
+        )
+        detector.update_mask()
+        self.assertEqual(detector.detect(self._half_change_frame()), [])
+        detector.config = RuntimeMotionConfig(
+            frame_shape=self.frame_shape, improve_contrast=False
+        )
+        detector.update_mask()
+        self.assertTrue(detector.detect(self._half_change_frame()))
 
     def _half_change_frame(self) -> np.ndarray:
         """Produce a frame where roughly half of the pixels are different."""

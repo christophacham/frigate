@@ -33,7 +33,7 @@ class ImprovedMotionDetector(MotionDetector):
             frame_height,
             frame_height * frame_shape[1] // frame_shape[0],
         )
-        self.avg_frame = np.zeros(self.motion_frame_size, np.float32)
+        self.avg_frame: np.ndarray
         self.motion_frame_count = 0
         self.frame_counter = 0
         self.update_mask()
@@ -112,7 +112,8 @@ class ImprovedMotionDetector(MotionDetector):
         # mask frame
         # this has to come after contrast improvement
         # Setting masked pixels to zero, to match the average frame at startup
-        resized_frame[self.mask] = [0]
+        if self.mask is not None:
+            resized_frame[self.mask] = 0
 
         ksize = 2 * self.blur_radius + 1
         resized_frame = cv2.GaussianBlur(
@@ -265,12 +266,17 @@ class ImprovedMotionDetector(MotionDetector):
         return motion_boxes
 
     def update_mask(self) -> None:
-        resized_mask = cv2.resize(
-            self.config.rasterized_mask,
-            dsize=(self.motion_frame_size[1], self.motion_frame_size[0]),
-            interpolation=cv2.INTER_AREA,
-        )
-        self.mask = np.where(resized_mask == [0])
+        """Resize configured masks without expanding the all-white default."""
+        mask = self.config.rasterized_mask
+        if mask.strides == (0, 0) and mask[0, 0]:
+            self.mask = None
+        else:
+            resized_mask = cv2.resize(
+                mask,
+                dsize=(self.motion_frame_size[1], self.motion_frame_size[0]),
+                interpolation=cv2.INTER_AREA,
+            )
+            self.mask = resized_mask == 0
 
         # Reset motion detection state when mask changes
         # so motion detection can quickly recalibrate with the new mask

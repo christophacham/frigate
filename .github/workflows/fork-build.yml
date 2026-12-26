@@ -156,6 +156,8 @@ jobs:
               frigate.test.test_recording_coverage \
               frigate.test.test_camera_maintainer \
               frigate.test.test_camera_watchdog \
+              frigate.test.test_shared_memory_frame_manager \
+              frigate.test.test_process \
               frigate.test.test_wall_clock_step \
               frigate.test.test_motion_detector \
               frigate.test.test_stationary_classifier \

@@ -18,8 +18,8 @@ import numpy as np
 from frigate.embeddings.maintainer import EmbeddingMaintainer
 from frigate.events.types import EventStateEnum, EventTypeEnum
 from frigate.track.object_processing import TrackedObjectProcessor
-from frigate.util.image import SharedMemoryFrameManager
-from frigate.video.ffmpeg import capture_frames
+from frigate.util.image import FrameReader, SharedMemoryFrameManager, frame_ledger_size
+from frigate.video.ffmpeg import _FrameRing, capture_frames
 
 
 def _fake_shm(size: int) -> SimpleNamespace:
@@ -173,9 +173,18 @@ def _open_from(segments: dict[str, SimpleNamespace]):
 
 
 class TestSharedMemoryFrameManagerFrameTimes(unittest.TestCase):
+    def test_reader_progress_does_not_overwrite_frame_times(self) -> None:
+        manager = SharedMemoryFrameManager()
+        manager.shm_store.update(_segments(cam_frame_times=frame_ledger_size(5)))
+        manager.frame_times("cam")[:] = 10
+        manager.reading("cam", FrameReader.output, 11)
+        manager.reading("cam", FrameReader.review, 12)
+        self.assertEqual(manager.frame_times("cam").tolist(), [10] * 5)
+        self.assertEqual(manager.frame_readers("cam").tolist(), [11, 12, 0])
+
     def test_frame_times_is_float64_view_over_ledger_segment(self) -> None:
         manager = SharedMemoryFrameManager()
-        segments = _segments(cam_frame_times=8 * 3)
+        segments = _segments(cam_frame_times=frame_ledger_size(3))
 
         with patch(
             "frigate.util.image.UntrackedSharedMemory",
@@ -200,7 +209,7 @@ class TestSharedMemoryFrameManagerFrameTimes(unittest.TestCase):
 
     def test_get_returns_frame_when_ledger_matches(self) -> None:
         manager = SharedMemoryFrameManager()
-        segments = _segments(cam_frame0=2_500, cam_frame_times=8 * 2)
+        segments = _segments(cam_frame0=2_500, cam_frame_times=frame_ledger_size(2))
         np.frombuffer(segments["cam_frame_times"].buf, dtype=np.float64)[0] = 100.25
 
         with patch(
@@ -214,7 +223,7 @@ class TestSharedMemoryFrameManagerFrameTimes(unittest.TestCase):
 
     def test_get_returns_none_when_slot_was_overwritten(self) -> None:
         manager = SharedMemoryFrameManager()
-        segments = _segments(cam_frame0=2_500, cam_frame_times=8 * 2)
+        segments = _segments(cam_frame0=2_500, cam_frame_times=frame_ledger_size(2))
         np.frombuffer(segments["cam_frame_times"].buf, dtype=np.float64)[0] = 200.0
 
         with (
@@ -233,7 +242,7 @@ class TestSharedMemoryFrameManagerFrameTimes(unittest.TestCase):
 
     def test_get_returns_none_when_slot_index_is_beyond_ledger(self) -> None:
         manager = SharedMemoryFrameManager()
-        segments = _segments(cam_frame5=2_500, cam_frame_times=8 * 2)
+        segments = _segments(cam_frame5=2_500, cam_frame_times=frame_ledger_size(2))
 
         with patch(
             "frigate.util.image.UntrackedSharedMemory",
@@ -249,11 +258,15 @@ class TestSharedMemoryFrameManagerFrameTimes(unittest.TestCase):
         sees a mismatch, which must drop every cached slot of that camera, not
         only the one being read, or later reads return the old pixels."""
         manager = SharedMemoryFrameManager()
-        stale = _segments(cam_frame0=2_500, cam_frame1=2_500, cam_frame_times=8 * 2)
+        stale = _segments(
+            cam_frame0=2_500, cam_frame1=2_500, cam_frame_times=frame_ledger_size(2)
+        )
         manager.shm_store.update(stale)
-        current = _segments(cam_frame0=2_500, cam_frame1=2_500, cam_frame_times=8 * 2)
+        current = _segments(
+            cam_frame0=2_500, cam_frame1=2_500, cam_frame_times=frame_ledger_size(2)
+        )
         current["cam_frame1"].buf[0] = 7
-        np.frombuffer(current["cam_frame_times"].buf, dtype=np.float64)[:] = (
+        np.frombuffer(current["cam_frame_times"].buf, dtype=np.float64)[:2] = (
             100.25,
             100.5,
         )
@@ -271,7 +284,9 @@ class TestSharedMemoryFrameManagerFrameTimes(unittest.TestCase):
 
     def test_get_keeps_cached_slots_when_only_lapped(self) -> None:
         manager = SharedMemoryFrameManager()
-        segments = _segments(cam_frame0=2_500, cam_frame1=2_500, cam_frame_times=8 * 2)
+        segments = _segments(
+            cam_frame0=2_500, cam_frame1=2_500, cam_frame_times=frame_ledger_size(2)
+        )
         manager.shm_store.update(segments)
         np.frombuffer(segments["cam_frame_times"].buf, dtype=np.float64)[0] = 200.0
 
@@ -313,6 +328,38 @@ class TestSharedMemoryFrameManagerFrameTimes(unittest.TestCase):
 
         self.assertIsNotNone(arr)
         self.assertNotIn("cam_frame_times", manager.shm_store)
+
+
+class TestFrameRing(unittest.TestCase):
+    def test_grows_for_slow_readers_then_reclaims_spares(self):
+        readers = np.array([5.0, 1.0, 0.0])
+        discard = MagicMock()
+        ring = _FrameRing(np.array([1, 2, 3, 4, 5, 0, 0, 0]), readers, 0, discard)
+        # Review still needs slot zero even though output has caught up.
+        self.assertEqual(ring.take(), 5)
+        ring.publish(5, 6)
+        readers[:] = [6, 6, 1]
+        self.assertEqual(ring.take(), 6)
+        ring.publish(6, 7)
+        for stamp in range(8, 25):
+            readers[:] = stamp - 1
+            ring.publish(ring.take(), stamp)
+        self.assertEqual(discard.call_count, 2)
+        self.assertEqual(len(ring.pending), 5)
+
+    def test_missing_output_uses_full_capacity_then_wraps(self):
+        ring = _FrameRing(np.zeros(8), np.zeros(3), 0, self.fail)
+        for i in range(20):
+            self.assertEqual(ring.take(), i % 8)
+            ring.publish(i % 8, i + 1)
+
+    def test_restart_preserves_unconsumed_slots_and_clock_steps(self):
+        readers = np.array([12.0, 0.0, 0.0])
+        ring = _FrameRing(np.array([14, 15, 11, 12, 13, 0]), readers, 0, self.fail)
+        self.assertEqual(ring.take(), 2)
+        ring.publish(2, 9)
+        readers[FrameReader.output] = 9
+        self.assertEqual(ring.take(), 3)
 
 
 class TestCaptureFrames(unittest.TestCase):

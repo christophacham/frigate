@@ -1,17 +1,20 @@
 """Manages ffmpeg processes for camera frame capture."""
 
 import logging
+import mmap
 import queue
 import subprocess as sp
 import threading
 import time
 from collections import defaultdict, deque
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from multiprocessing import Queue, Value
 from multiprocessing.synchronize import Event as MpEvent
 from typing import Any
 
+import numpy as np
 import psutil
 
 from frigate.camera import CameraMetrics
@@ -39,6 +42,7 @@ from frigate.util.builtin import EventsPerSecond, get_record_segment_time
 from frigate.util.ffmpeg import start_or_restart_ffmpeg, stop_ffmpeg
 from frigate.util.image import (
     FrameManager,
+    FrameReader,
     SharedMemoryFrameManager,
 )
 from frigate.util.process import FrigateProcess
@@ -47,6 +51,9 @@ logger = logging.getLogger(__name__)
 
 RECORD_GRACE_SECONDS = 90
 MAX_STRANDED_CAPTURE_THREADS = 3
+# Allow for a frame being filled, two queued, one in tracking and one in
+# output. Slower subscribers can use the full configured SHM capacity.
+MIN_ACTIVE_SLOTS = 5
 
 
 @dataclass
@@ -71,6 +78,66 @@ def _close_process_stdout(process: sp.Popen[Any] | None) -> None:
         pass
 
 
+class _FrameRing:
+    """Reuse the oldest consumed slot before touching another tmpfs segment."""
+
+    def __init__(
+        self,
+        times: np.ndarray,
+        readers: np.ndarray | None,
+        start: int,
+        discard: Callable[[int], None],
+    ) -> None:
+        self.readers = readers
+        self.discard = discard
+        self.caught_up = 0
+        # On reconnect or capture replacement, keep outstanding frames in order.
+        self.pending = deque(sorted((float(t), i) for i, t in enumerate(times) if t))
+        self.free = deque(
+            i for i in (*range(start, len(times)), *range(start)) if not times[i]
+        )
+
+    def take(self) -> int:
+        """Grow on lag, falling back to the original FIFO at capacity."""
+        if len(self.pending) >= MIN_ACTIVE_SLOTS and self.readers is not None:
+            # Output is downstream of tracking and object processing. Review
+            # and embeddings join when they first receive video. Compare by
+            # identity rather than wall-clock order (NTP can step backwards).
+            cursors = self.readers.tolist()
+            waiting = set(cursors)
+            waiting.discard(0)
+            for age, (stamp, _) in enumerate(reversed(self.pending)):
+                waiting.discard(stamp)
+                if not waiting:
+                    break
+
+            if (
+                cursors[FrameReader.output]
+                and not waiting
+                and age < len(self.pending) - 1
+            ):
+                # Avoid churning pages on brief fluctuations. Release at most
+                # one spare per frame after a full ring of timely reads.
+                self.caught_up = self.caught_up + 1 if age < MIN_ACTIVE_SLOTS - 1 else 0
+                if (
+                    self.caught_up >= MIN_ACTIVE_SLOTS
+                    and len(self.pending) > MIN_ACTIVE_SLOTS
+                ):
+                    _, spare = self.pending.popleft()
+                    self.discard(spare)
+                    self.free.appendleft(spare)
+                return self.pending.popleft()[1]
+
+        self.caught_up = 0
+        if self.free:
+            return self.free.popleft()
+        return self.pending.popleft()[1]
+
+    def publish(self, index: int, stamp: float) -> None:
+        """Keep a successfully queued slot until readers move past it."""
+        self.pending.append((stamp, index))
+
+
 def capture_frames(
     ffmpeg_process: sp.Popen[Any],
     config: CameraConfig,
@@ -90,13 +157,29 @@ def capture_frames(
     skipped_eps = EventsPerSecond()
     skipped_eps.start()
     frame_times = frame_manager.frame_times(config.name)
-    if frame_times is None:
+    if frame_times is None or len(frame_times) != shm_frame_count:
         logger.error(
             "%s: Frame times shared memory is unavailable, exiting capture thread",
             config.name,
         )
         return
 
+    def discard(index: int) -> None:
+        # Punch a hole in tmpfs without unlinking the named slot or invalidating
+        # other processes' mappings. MADV_DONTNEED alone would retain the pages.
+        frame_times[index] = 0
+        buf = frame_manager.write(f"{config.name}_frame{index}")
+        if buf is not None and hasattr(mmap, "MADV_REMOVE"):
+            try:
+                buf.obj.madvise(mmap.MADV_REMOVE)
+            except OSError:
+                # An unsupported backing store still permits normal slot reuse.
+                pass
+
+    ring = _FrameRing(
+        frame_times, frame_manager.frame_readers(config.name), frame_index, discard
+    )
+    frame_index = ring.take()
     while not stop_event.is_set():
         # CameraWatchdog applies enabled updates onto this same CameraConfig
         # before it stops ffmpeg. Do not subscribe here: it would be rebuilt per
@@ -152,7 +235,8 @@ def capture_frames(
             skipped_eps.update()
             continue
 
-        frame_index = 0 if frame_index == shm_frame_count - 1 else frame_index + 1
+        ring.publish(frame_index, current_frame.value)
+        frame_index = ring.take()
 
 
 @dataclass

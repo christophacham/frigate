@@ -76,7 +76,7 @@ from frigate.models import Event, Recordings, ReviewSegment, Timeline, Trigger
 from frigate.types import TrackedObjectUpdateTypesEnum
 from frigate.util.builtin import serialize
 from frigate.util.file import get_event_thumbnail_bytes
-from frigate.util.image import SharedMemoryFrameManager
+from frigate.util.image import FrameReader, SharedMemoryFrameManager
 
 from .embeddings import Embeddings
 
@@ -803,6 +803,10 @@ class EmbeddingMaintainer(threading.Thread):
         if camera_config is None:
             return
 
+        # Object updates arrive on a separate queue and can still reference
+        # earlier frames. Hold the cursor while that queue is backlogged.
+        if not self.event_subscriber.socket.poll(0):
+            self.frame_manager.reading(camera, FrameReader.embeddings, frame_time)
         dedicated_lpr_enabled = (
             camera_config.type == CameraTypeEnum.lpr
             and "license_plate" not in camera_config.objects.track

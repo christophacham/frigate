@@ -5,6 +5,8 @@ import json
 import logging
 import os
 from collections.abc import Mapping
+from dataclasses import dataclass
+from functools import cached_property
 from typing import Any, Self
 
 import numpy as np
@@ -133,10 +135,35 @@ version: {CURRENT_CONFIG_VERSION}
 stream_info_retriever = StreamInfoRetriever()
 
 
+@dataclass
+class _MaskRaster:
+    """Keep the pixel cache local to processes that need it."""
+
+    shape: tuple[int, int]
+    polygons: list[str]
+
+    def __reduce__(self):
+        # Workers and config subscribers only need the geometry. Never
+        # include a full-resolution array in their startup or update payloads.
+        return type(self), (self.shape, self.polygons)
+
+    @cached_property
+    def pixels(self) -> np.ndarray:
+        """Build the exact full-resolution mask on first use."""
+        if not self.polygons:
+            return np.broadcast_to(np.uint8(255), self.shape)
+        return create_mask(self.shape, self.polygons)
+
+
 class RuntimeMotionConfig(MotionConfig):
     """Runtime version of MotionConfig with rasterized masks."""
 
-    rasterized_mask: np.ndarray = Field(default=None, exclude=True)
+    _raster: _MaskRaster
+
+    @property
+    def rasterized_mask(self) -> np.ndarray:
+        """Return the full-resolution motion mask."""
+        return self._raster.pixels
 
     def __init__(self, **config):
         frame_shape = config.get("frame_shape", (1, 1))
@@ -175,12 +202,10 @@ class RuntimeMotionConfig(MotionConfig):
                 else:
                     enabled_coords.append(coords)
 
+        self._raster = _MaskRaster(frame_shape, enabled_coords)
+        # Validate configured polygons during config loading.
         if enabled_coords:
-            self.rasterized_mask = create_mask(frame_shape, enabled_coords)
-        else:
-            empty_mask = np.zeros(frame_shape, np.uint8)
-            empty_mask[:] = 255
-            self.rasterized_mask = empty_mask
+            _ = self._raster.pixels
 
     model_config = ConfigDict(arbitrary_types_allowed=True, extra="ignore")
 
@@ -188,7 +213,12 @@ class RuntimeMotionConfig(MotionConfig):
 class RuntimeFilterConfig(FilterConfig):
     """Runtime version of FilterConfig with rasterized masks."""
 
-    rasterized_mask: np.ndarray | None = Field(default=None, exclude=True)
+    _raster: _MaskRaster | None
+
+    @property
+    def rasterized_mask(self) -> np.ndarray | None:
+        """Return the enabled object mask, if configured."""
+        return self._raster.pixels if self._raster is not None else None
 
     def __init__(self, **config):
         frame_shape = config.get("frame_shape", (1, 1))
@@ -247,10 +277,11 @@ class RuntimeFilterConfig(FilterConfig):
                 else:
                     enabled_coords.append(coords)
 
-        if enabled_coords:
-            self.rasterized_mask = create_mask(frame_shape, enabled_coords)
-        else:
-            self.rasterized_mask = None
+        self._raster = (
+            _MaskRaster(frame_shape, enabled_coords) if enabled_coords else None
+        )
+        if self._raster is not None:
+            _ = self._raster.pixels
 
     model_config = ConfigDict(arbitrary_types_allowed=True, extra="ignore")
 

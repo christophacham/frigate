@@ -1,6 +1,8 @@
 """Manages camera object detection processes."""
 
+import ctypes
 import logging
+import os
 import queue
 import random
 import time
@@ -54,6 +56,22 @@ from frigate.util.time import get_tomorrow_at_time
 logger = logging.getLogger(__name__)
 
 
+def _configure_tracker_allocator() -> None:
+    """Return large temporary region crops to Linux when they are freed."""
+    # glibc normally raises the mmap threshold after freeing large buffers.
+    # Varying region sizes then leave several full RGB crops in each heap.
+    # Keep this local to trackers and honor explicit allocator settings.
+    if (
+        "MALLOC_MMAP_THRESHOLD_" in os.environ
+        or "glibc.malloc.mmap_threshold=" in os.environ.get("GLIBC_TUNABLES", "")
+    ):
+        return
+    libc = ctypes.CDLL(None)
+    if hasattr(libc, "gnu_get_libc_version") and hasattr(libc, "mallopt"):
+        m_mmap_threshold = -3
+        libc.mallopt(m_mmap_threshold, 256 * 1024)
+
+
 class CameraTracker(FrigateProcess):
     def __init__(
         self,
@@ -86,6 +104,7 @@ class CameraTracker(FrigateProcess):
 
     def run(self) -> None:
         self.pre_run_setup(self.log_config)
+        _configure_tracker_allocator()
 
         # OpenCV only sees small images here, and its default per-core thread
         # pool burns ~5x the CPU of running them inline
@@ -319,7 +338,9 @@ def process_frames(
         camera_metrics.detection_frame.value = frame_time
         ptz_metrics.frame_time.value = frame_time
 
-        frame = frame_manager.get(frame_name, (frame_shape[0] * 3 // 2, frame_shape[1]))
+        frame = frame_manager.get(
+            frame_name, (frame_shape[0] * 3 // 2, frame_shape[1]), frame_time
+        )
 
         if frame is None:
             logger.debug(

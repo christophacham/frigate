@@ -34,6 +34,7 @@ from frigate.review.severity import get_review_severity
 from frigate.review.types import SeverityEnum
 from frigate.track.object_processing import ManualEventState
 from frigate.util.image import (
+    FrameReader,
     SharedMemoryFrameManager,
     calculate_16_9_crop,
     write_image,
@@ -816,6 +817,9 @@ class ReviewSegmentMaintainer(threading.Thread):
 
             if camera not in self.config.cameras:
                 continue
+
+            if topic == DetectionTypeEnum.video.value:
+                self.frame_manager.reading(camera, FrameReader.review, frame_time)
 
             if (
                 not self.config.cameras[camera].enabled
