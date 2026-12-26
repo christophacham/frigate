@@ -1,6 +1,6 @@
 import { Preview } from "@/types/preview";
 import { TimeRange } from "@/types/timeline";
-import { useEffect, useMemo, useState } from "react";
+import { useMemo } from "react";
 import useSWR from "swr";
 import { useHourRollover } from "@/hooks/use-hour-rollover";
 
@@ -11,7 +11,7 @@ type OptionalCameraPreviewProps = {
   refreshOnHourRollover?: boolean;
 };
 export function useCameraPreviews(
-  initialTimeRange: TimeRange,
+  timeRange: TimeRange,
   {
     camera = "all",
     autoRefresh = true,
@@ -19,12 +19,6 @@ export function useCameraPreviews(
     refreshOnHourRollover = false,
   }: OptionalCameraPreviewProps,
 ) {
-  const [timeRange, setTimeRange] = useState(initialTimeRange);
-
-  useEffect(() => {
-    setTimeRange(initialTimeRange);
-  }, [initialTimeRange]);
-
   const { data: allPreviews, mutate: refreshPreviews } = useSWR<Preview[]>(
     fetchPreviews
       ? `preview/${camera}/start/${Math.round(timeRange.after)}/end/${Math.round(timeRange.before)}`

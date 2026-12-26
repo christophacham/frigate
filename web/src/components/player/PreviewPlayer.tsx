@@ -2,12 +2,12 @@ import {
   MutableRefObject,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
 } from "react";
 import useSWR from "swr";
-import { FrigateConfig } from "@/types/frigateConfig";
 import { Preview } from "@/types/preview";
 import { PreviewPlayback } from "@/types/playback";
 import { isCurrentOrPreviousHour } from "@/utils/dateUtil";
@@ -35,7 +35,6 @@ const FAST_SEEK_SETTLE_MS = 45;
 const MIN_SEEK_DELTA_S = 0.05;
 
 type PreviewPlayerProps = {
-  previewRef?: (ref: HTMLDivElement | null) => void;
   className?: string;
   camera: string;
   timeRange: TimeRange;
@@ -43,19 +42,16 @@ type PreviewPlayerProps = {
   startTime?: number;
   isScrubbing: boolean;
   forceAspect?: number;
-  isVisible?: boolean;
-  onControllerReady: (controller: PreviewController) => void;
+  onControllerReady: (controller: PreviewController) => void | (() => void);
   onClick?: () => void;
 };
 export default function PreviewPlayer({
-  previewRef,
   className,
   camera,
   timeRange,
   cameraPreviews,
   startTime,
   isScrubbing,
-  isVisible = true,
   onControllerReady,
   onClick,
 }: PreviewPlayerProps) {
@@ -70,7 +66,6 @@ export default function PreviewPlayer({
   if (currentPreview) {
     return (
       <PreviewVideoPlayer
-        visibilityRef={previewRef}
         className={className}
         camera={camera}
         timeRange={timeRange}
@@ -78,7 +73,6 @@ export default function PreviewPlayer({
         initialPreview={currentPreview}
         startTime={startTime}
         isScrubbing={isScrubbing}
-        isVisible={isVisible}
         currentHourFrame={currentHourFrame}
         onControllerReady={onControllerReady}
         onClick={onClick}
@@ -114,7 +108,6 @@ export default function PreviewPlayer({
 }
 
 type PreviewVideoPlayerProps = {
-  visibilityRef?: (ref: HTMLDivElement | null) => void;
   className?: string;
   camera: string;
   timeRange: TimeRange;
@@ -122,14 +115,12 @@ type PreviewVideoPlayerProps = {
   initialPreview?: Preview;
   startTime?: number;
   isScrubbing: boolean;
-  isVisible: boolean;
   currentHourFrame?: string;
-  onControllerReady: (controller: PreviewVideoController) => void;
+  onControllerReady: PreviewPlayerProps["onControllerReady"];
   onClick?: () => void;
   setCurrentHourFrame: (src: string | undefined) => void;
 };
 function PreviewVideoPlayer({
-  visibilityRef,
   className,
   camera,
   timeRange,
@@ -137,38 +128,27 @@ function PreviewVideoPlayer({
   initialPreview,
   startTime,
   isScrubbing,
-  isVisible,
   currentHourFrame,
   onControllerReady,
   onClick,
   setCurrentHourFrame,
 }: PreviewVideoPlayerProps) {
   const { t } = useTranslation(["components/player"]);
-  const { data: config } = useSWR<FrigateConfig>("config");
-
   const cameraName = useCameraFriendlyName(camera);
   // controlling playback
 
   const previewRef = useRef<HTMLVideoElement | null>(null);
   const holdCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const controller = useMemo(() => {
-    if (!config || !previewRef.current) {
-      return undefined;
-    }
-
-    return new PreviewVideoController(camera, previewRef, holdCanvasRef);
-    // we only care when preview is ready
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [camera, config, previewRef.current]);
+  const controller = useMemo(
+    () => new PreviewVideoController(camera, previewRef, holdCanvasRef),
+    [camera],
+  );
 
   useEffect(() => {
-    if (!controller) {
-      return;
-    }
-
-    onControllerReady(controller);
+    const unregister = onControllerReady(controller);
 
     return () => {
+      unregister?.();
       controller.dispose();
     };
     // we only want to fire once when players are ready
@@ -176,10 +156,6 @@ function PreviewVideoPlayer({
   }, [controller]);
 
   useEffect(() => {
-    if (!controller) {
-      return;
-    }
-
     controller.scrubbing = isScrubbing;
   }, [controller, isScrubbing]);
 
@@ -198,7 +174,7 @@ function PreviewVideoPlayer({
   // Proactively prefetch current and adjacent hour preview MP4s into local Blob
   // Object URLs so scrubbing never waits on HTTP Range or auth_request roundtrips.
   useEffect(() => {
-    if (!isVisible || !currentPreview || !cameraPreviews.length) {
+    if (!currentPreview || !cameraPreviews.length) {
       return;
     }
 
@@ -216,13 +192,13 @@ function PreviewVideoPlayer({
     }
 
     previewBlobCache.prefetch(urlsToPrefetch);
-  }, [camera, cameraPreviews, currentPreview, isVisible]);
+  }, [camera, cameraPreviews, currentPreview]);
 
-  // Keep <video> wired to the in-memory Blob URL whenever available for the
-  // active preview, falling back to the child <source> element otherwise.
-  useEffect(() => {
+  // Apply a cached blob before the browser starts a redundant request for
+  // the child source when a camera scrolls back into view or is reselected.
+  useLayoutEffect(() => {
     const video = previewRef.current;
-    if (!video || !currentPreview || !isVisible) {
+    if (!video || !currentPreview) {
       return;
     }
 
@@ -241,13 +217,9 @@ function PreviewVideoPlayer({
       video.removeAttribute("src");
     }
     video.load();
-  }, [currentPreview, isVisible]);
+  }, [currentPreview]);
 
   const onPreviewSeeked = useCallback(() => {
-    if (!controller) {
-      return;
-    }
-
     if (currentHourFrame) {
       setCurrentHourFrame(undefined);
     }
@@ -305,10 +277,6 @@ function PreviewVideoPlayer({
   );
 
   useEffect(() => {
-    if (!controller) {
-      return;
-    }
-
     const preview = getPreviewForTimeRange(cameraPreviews, camera, timeRange);
 
     if (preview != currentPreview) {
@@ -327,7 +295,6 @@ function PreviewVideoPlayer({
 
   return (
     <div
-      ref={visibilityRef}
       className={cn(
         "relative flex w-full justify-center overflow-hidden rounded-lg bg-black md:rounded-2xl",
         onClick && "cursor-pointer",
@@ -342,45 +309,39 @@ function PreviewVideoPlayer({
           src={currentHourFrame}
         />
       )}
-      {isVisible && (
-        <video
-          ref={previewRef}
-          className="absolute size-full"
-          preload="auto"
-          autoPlay
-          playsInline
-          muted
-          disableRemotePlayback
-          disablePictureInPicture
-          onSeeked={onPreviewSeeked}
-          onError={() => controller?.handleSeekError()}
-          onLoadedData={() => {
-            if (firstLoad) {
-              setFirstLoad(false);
-            }
+      <video
+        ref={previewRef}
+        className="absolute size-full"
+        preload="auto"
+        autoPlay
+        playsInline
+        muted
+        disableRemotePlayback
+        disablePictureInPicture
+        onSeeked={onPreviewSeeked}
+        onError={() => controller.handleSeekError()}
+        onLoadedData={() => {
+          if (firstLoad) {
+            setFirstLoad(false);
+          }
 
-            if (controller) {
-              controller.previewReady();
-            } else {
-              previewRef.current?.pause();
-            }
+          controller.previewReady();
 
-            if (previewRef.current && startTime && currentPreview) {
-              const target = Math.max(0, startTime - currentPreview.start);
-              if (Math.abs(previewRef.current.currentTime - target) > 0.1) {
-                previewRef.current.currentTime = target;
-              }
+          if (previewRef.current && startTime && currentPreview) {
+            const target = Math.max(0, startTime - currentPreview.start);
+            if (Math.abs(previewRef.current.currentTime - target) > 0.1) {
+              previewRef.current.currentTime = target;
             }
-          }}
-        >
-          {currentPreview != undefined && (
-            <source
-              src={`${baseUrl}${currentPreview.src.substring(1)}`}
-              type={currentPreview.type}
-            />
-          )}
-        </video>
-      )}
+          }
+        }}
+      >
+        {currentPreview != undefined && (
+          <source
+            src={`${baseUrl}${currentPreview.src.substring(1)}`}
+            type={currentPreview.type}
+          />
+        )}
+      </video>
       <canvas
         ref={holdCanvasRef}
         className="pointer-events-none absolute size-full object-contain opacity-0"
@@ -636,7 +597,7 @@ type PreviewFramesPlayerProps = {
   camera: string;
   timeRange: TimeRange;
   startTime?: number;
-  onControllerReady: (controller: PreviewController) => void;
+  onControllerReady: PreviewPlayerProps["onControllerReady"];
   onClick?: () => void;
   setCurrentHourFrame: (src: string) => void;
 };
@@ -729,7 +690,7 @@ function PreviewFramesPlayer({
   }, [camera]);
 
   const controller = useMemo(() => {
-    if (!frameTimes || !imgRef.current) {
+    if (!frameTimes) {
       return undefined;
     }
 
@@ -741,8 +702,7 @@ function PreviewFramesPlayer({
       setCurrentHourFrame,
       handleFrameReady,
     );
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [imgRef, frameTimes, imgRef.current]);
+  }, [camera, frameTimes, setCurrentHourFrame, handleFrameReady]);
 
   // initial state
 
@@ -761,7 +721,7 @@ function PreviewFramesPlayer({
       return;
     }
 
-    onControllerReady(controller);
+    return onControllerReady(controller);
 
     // we only want to fire once when players are ready
     // eslint-disable-next-line react-hooks/exhaustive-deps

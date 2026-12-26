@@ -156,7 +156,9 @@ export default function Events() {
     return true;
   });
 
+  const [resolvingReview, setResolvingReview] = useState(false);
   useSearchEffect("id", (reviewId: string) => {
+    setResolvingReview(true);
     axios
       .get(`review/${reviewId}`)
       .then((resp) => {
@@ -176,7 +178,8 @@ export default function Events() {
           );
         }
       })
-      .catch(() => {});
+      .catch(() => {})
+      .finally(() => setResolvingReview(false));
 
     return true;
   });
@@ -515,13 +518,16 @@ export default function Events() {
     };
   }, [selectedTimeRange]);
 
-  const allPreviews = useCameraPreviews(
-    previewTimes ?? { after: 0, before: 0 },
-    {
-      fetchPreviews: previewTimes != undefined,
-      refreshOnHourRollover: true,
-    },
-  );
+  // A direct History link renders here before its recording state is set.
+  // Leave the preview list to the player until the user returns to Review.
+  const allPreviews = useCameraPreviews(previewTimes, {
+    fetchPreviews:
+      !recording &&
+      !params.has(RECORDING_REVIEW_LINK_PARAM) &&
+      !params.has("id") &&
+      !resolvingReview,
+    refreshOnHourRollover: true,
+  });
 
   // review status
 
@@ -630,7 +636,7 @@ export default function Events() {
           allCameras={selectedReviewData.allCameras}
           reviewItems={reviews}
           reviewSummary={reviewSummary}
-          allPreviews={allPreviews}
+          previewTimes={previewTimes}
           timeRange={selectedTimeRange}
           filter={reviewFilter}
           updateFilter={onUpdateFilter}

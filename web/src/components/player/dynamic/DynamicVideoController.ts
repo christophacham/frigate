@@ -26,7 +26,7 @@ export class DynamicVideoController {
   // main state
   public camera = "";
   private playerController: HTMLVideoElement;
-  private previewController: PreviewController;
+  private getPreviewController: () => PreviewController | null;
   private setNoRecording: (noRecs: boolean) => void;
   private setFocusedItem: (timeline: TrackingDetailsSequence) => void;
   private onPreseek?: (seekSeconds: number) => void;
@@ -42,7 +42,7 @@ export class DynamicVideoController {
   constructor(
     camera: string,
     playerController: HTMLVideoElement,
-    previewController: PreviewController,
+    getPreviewController: () => PreviewController | null,
     annotationOffset: number,
     defaultMode: PlayerMode,
     setNoRecording: (noRecs: boolean) => void,
@@ -51,7 +51,7 @@ export class DynamicVideoController {
   ) {
     this.camera = camera;
     this.playerController = playerController;
-    this.previewController = previewController;
+    this.getPreviewController = getPreviewController;
     this.annotationOffset = annotationOffset;
     this.playerMode = defaultMode;
     this.setNoRecording = setNoRecording;
@@ -279,10 +279,9 @@ export class DynamicVideoController {
   }
 
   scrubToTimestamp(time: number, saveIfNotReady: boolean = false) {
-    const scrubResult = this.previewController.scrubToTimestamp(time);
-
-    if (!scrubResult && saveIfNotReady) {
-      this.previewController.setNewPreviewStartTime(time);
+    const preview = this.getPreviewController();
+    if (preview && !preview.scrubToTimestamp(time) && saveIfNotReady) {
+      preview.setNewPreviewStartTime(time);
     }
 
     // pause even when no preview can render this range: a hidden player
