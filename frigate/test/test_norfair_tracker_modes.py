@@ -67,6 +67,32 @@ class TestTrackerSelection(unittest.TestCase):
                 [(label, 0.9, BOX, 30000, 0.33, (0, 0, 640, 640))],
             )
 
+    def test_idle_skips_empty_tracker_and_accepts_first_detection(self):
+        tracker = self.make_tracker(enabled=False)
+        default = tracker.get_tracker("person")
+        default.update = MagicMock(wraps=default.update)
+        tracker.update_frame_times("frame", self.frame_time)
+        default.update.assert_not_called()
+        tracker.frame_manager.get.assert_not_called()
+
+        self.run_frames(tracker, 1)
+        default.update.assert_called_once()
+        self.assertTrue(default.tracked_objects)
+        self.assertTrue(tracker.untracked_object_boxes)
+
+        # A tentative track still needs to expire on empty frames, even after
+        # untracked_object_boxes has been cleared.
+        for _ in range(20):
+            self.frame_time += 0.2
+            tracker.update_frame_times("frame", self.frame_time)
+        self.assertFalse(default.tracked_objects)
+        self.assertFalse(tracker.untracked_object_boxes)
+
+    def test_empty_ptz_frame_still_updates_camera_motion(self):
+        tracker = self.make_tracker(enabled=True)
+        tracker.update_frame_times("frame", self.frame_time)
+        tracker.ptz_motion_estimator.motion_estimator.assert_called_once()
+
     def test_disabling_autotracking_falls_back_to_static_tracker(self):
         tracker = self.make_tracker(enabled=True)
         self.run_frames(tracker, 10)

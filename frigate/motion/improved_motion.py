@@ -1,4 +1,7 @@
-import logging
+"""Detect changes against a running background at motion resolution."""
+
+from collections import deque
+from typing import NamedTuple
 
 import cv2
 import numpy as np
@@ -8,7 +11,20 @@ from frigate.config.config import RuntimeMotionConfig
 from frigate.motion import MotionDetector
 from frigate.util.image import grab_cv2_contours
 
-logger = logging.getLogger(__name__)
+_LEVELS = np.arange(256, dtype=np.float64)
+
+
+def _interpolate(lower: int, upper: int, fraction: float) -> int:
+    # Match np.percentile's rounding before truncating to a byte.
+    if fraction >= 0.5:
+        return int(upper - (upper - lower) * (1 - fraction))
+    return int(lower + (upper - lower) * fraction)
+
+
+class _IdleFrame(NamedTuple):
+    raw: np.ndarray
+    blurred: np.ndarray
+    limits: tuple[int, int] | None
 
 
 class ImprovedMotionDetector(MotionDetector):
@@ -33,25 +49,54 @@ class ImprovedMotionDetector(MotionDetector):
             frame_height,
             frame_height * frame_shape[1] // frame_shape[0],
         )
-        self.avg_frame = np.zeros(self.motion_frame_size, np.float32)
-        self.motion_frame_count = 0
         self.frame_counter = 0
         self.update_mask()
         self.save_images = False
-        self.calibrating = True
         self.blur_radius = blur_radius
         self.interpolation = interpolation
-        self.contrast_values = np.zeros((contrast_frame_history, 2), np.uint8)
-        self.contrast_values[:, 1:2] = 255
-        self.contrast_values_index = 0
+        self.contrast_values = deque([(0, 255)] * contrast_frame_history)
+        self._contrast_sum = (0, 255 * contrast_frame_history)
+        self._contrast_lut = _LEVELS.astype(np.uint8)
+        # NumPy's linear percentiles interpolate adjacent zero-based ranks.
+        last = self.motion_frame_size[0] * self.motion_frame_size[1] - 1
+        low, high = 0.04 * last, 0.96 * last
+        self._ranks = np.array([int(low), int(low) + 1, int(high), int(high) + 1])
+        self._fractions = (low % 1, high % 1)
         self.ptz_metrics = ptz_metrics
         self.autotracking_enabled = autotracking_enabled
         self.last_stop_time: float | None = None
 
     def is_calibrating(self) -> bool:
+        """Return whether the background is still settling."""
         return self.calibrating
 
+    def _contrast_limits(self, frame: np.ndarray) -> tuple[int, int] | None:
+        # A single byte histogram replaces two full-frame percentile partitions.
+        counts = cv2.calcHist([frame], [0], None, [256], [0, 256]).cumsum()
+        a, b, c, d = counts.searchsorted(self._ranks, side="right").tolist()
+        low, high = self._fractions
+        minimum = _interpolate(a, b, low)
+        maximum = _interpolate(c, d, high)
+        return (minimum, maximum) if minimum < maximum else None
+
+    def _update_contrast(self, limits: tuple[int, int]) -> None:
+        old = self.contrast_values.popleft()
+        self.contrast_values.append(limits)
+        if old == limits:
+            return
+
+        low = self._contrast_sum[0] + limits[0] - old[0]
+        high = self._contrast_sum[1] + limits[1] - old[1]
+        self._contrast_sum = (low, high)
+        avg_min = low / len(self.contrast_values)
+        avg_max = high / len(self.contrast_values)
+        levels = np.clip(_LEVELS, avg_min, avg_max)
+        self._contrast_lut = (((levels - avg_min) / (avg_max - avg_min)) * 255).astype(
+            np.uint8
+        )
+
     def detect(self, frame: np.ndarray) -> list[tuple[int, int, int, int]]:
+        """Return motion boxes for this frame, including the first change after idle."""
         motion_boxes: list[tuple[int, int, int, int]] = []
 
         if not self.config.enabled:
@@ -74,45 +119,44 @@ class ImprovedMotionDetector(MotionDetector):
         gray = frame[0 : self.frame_shape[0], 0 : self.frame_shape[1]]
 
         # resize frame
-        resized_frame = cv2.resize(
+        raw = cv2.resize(
             gray,
             dsize=(self.motion_frame_size[1], self.motion_frame_size[0]),
             interpolation=self.interpolation,
         )
 
-        if self.save_images:
-            resized_saved = resized_frame.copy()
+        # Compare every motion pixel. A sampled grid could miss a small object.
+        # Even on repeats, the contrast window and background must keep advancing.
+        idle = self._idle
+        self._idle = None
+        can_idle = not self.save_images and not self.autotracking_enabled
+        if (
+            can_idle
+            and idle is not None
+            and (idle.limits is None or idle.limits == self.contrast_values[0])
+            and cv2.norm(raw, idle.raw, cv2.NORM_INF) == 0
+        ):
+            if idle.limits is not None:
+                self.contrast_values.rotate(-1)
+            cv2.accumulateWeighted(
+                idle.blurred, self.avg_frame, self.config.frame_alpha
+            )
+            self._idle = idle
+            return []
 
-        # Improve contrast
-        if self.config.improve_contrast:
-            # TODO tracking moving average of min/max to avoid sudden contrast changes
-            min_value = np.percentile(resized_frame, 4).astype(np.uint8)
-            max_value = np.percentile(resized_frame, 96).astype(np.uint8)
-            # skip contrast calcs if the image is a single color
-            if min_value < max_value:
-                # keep track of the last 50 contrast values
-                self.contrast_values[self.contrast_values_index] = [
-                    min_value,
-                    max_value,
-                ]
-                self.contrast_values_index += 1
-                if self.contrast_values_index == len(self.contrast_values):
-                    self.contrast_values_index = 0
-
-                avg_min, avg_max = np.mean(self.contrast_values, axis=0)
-
-                resized_frame = np.clip(resized_frame, avg_min, avg_max)
-                resized_frame = (
-                    ((resized_frame - avg_min) / (avg_max - avg_min)) * 255
-                ).astype(np.uint8)
+        limits = self._contrast_limits(raw) if self.config.improve_contrast else None
+        if limits is not None:
+            self._update_contrast(limits)
+            resized_frame = cv2.LUT(raw, self._contrast_lut)
+        else:
+            resized_frame = raw
 
         if self.save_images:
             contrasted_saved = resized_frame.copy()
 
-        # mask frame
-        # this has to come after contrast improvement
-        # Setting masked pixels to zero, to match the average frame at startup
-        resized_frame[self.mask] = [0]
+        # Mask after contrast and leave the raw frame intact for comparison.
+        if self.mask is not None:
+            resized_frame = cv2.bitwise_and(resized_frame, self.mask)
 
         ksize = 2 * self.blur_radius + 1
         resized_frame = cv2.GaussianBlur(
@@ -135,6 +179,18 @@ class ImprovedMotionDetector(MotionDetector):
         thresh = cv2.threshold(
             frameDelta, self.config.threshold, 255, cv2.THRESH_BINARY
         )[1]
+
+        # With no foreground pixels there are no contours, even after dilation.
+        # A normal blend can only move the background closer to this frame.
+        if can_idle and not cv2.hasNonZero(thresh):
+            self.calibrating = False
+            self.motion_frame_count = 0
+            if 0 <= self.config.frame_alpha <= 1:
+                self._idle = _IdleFrame(raw, resized_frame, limits)
+            cv2.accumulateWeighted(
+                resized_frame, self.avg_frame, self.config.frame_alpha
+            )
+            return []
 
         # dilate the thresholded image to fill in holes, then find contours
         # on thresholded image
@@ -228,7 +284,7 @@ class ImprovedMotionDetector(MotionDetector):
                     2,
                 )
             frames = [
-                cv2.cvtColor(resized_saved, cv2.COLOR_GRAY2BGR),
+                cv2.cvtColor(raw, cv2.COLOR_GRAY2BGR),
                 cv2.cvtColor(contrasted_saved, cv2.COLOR_GRAY2BGR),
                 cv2.cvtColor(blurred_saved, cv2.COLOR_GRAY2BGR),
                 cv2.cvtColor(frameDelta, cv2.COLOR_GRAY2BGR),
@@ -265,16 +321,23 @@ class ImprovedMotionDetector(MotionDetector):
         return motion_boxes
 
     def update_mask(self) -> None:
+        """Rebuild the motion mask and reset the background."""
         resized_mask = cv2.resize(
             self.config.rasterized_mask,
             dsize=(self.motion_frame_size[1], self.motion_frame_size[0]),
             interpolation=cv2.INTER_AREA,
         )
-        self.mask = np.where(resized_mask == [0])
+        # Only fully masked pixels are excluded after area interpolation.
+        self.mask = (
+            cv2.threshold(resized_mask, 0, 255, cv2.THRESH_BINARY)[1]
+            if resized_mask.min() == 0
+            else None
+        )
 
         # Reset motion detection state when mask changes
         # so motion detection can quickly recalibrate with the new mask
         self.avg_frame = np.zeros(self.motion_frame_size, np.float32)
+        self._idle: _IdleFrame | None = None
         self.calibrating = True
         self.motion_frame_count = 0
 
