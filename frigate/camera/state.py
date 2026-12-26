@@ -29,6 +29,8 @@ from frigate.util.image import (
 
 logger = logging.getLogger(__name__)
 
+_FRAME_UNSET: Any = object()
+
 
 class CameraState:
     def __init__(
@@ -353,13 +355,18 @@ class CameraState:
         current_detections: dict[str, dict[str, Any]],
         motion_boxes: list[tuple[int, int, int, int]],
         regions: list[tuple[int, int, int, int]],
+        current_frame: Any = _FRAME_UNSET,
     ) -> None:
         if self._discard_stale_resolution_state(current_detections):
             return
 
-        current_frame = self.frame_manager.get_pinned(
-            frame_name, self.camera_config.frame_shape_yuv, frame_time
-        )
+        if current_frame is _FRAME_UNSET or (
+            current_frame is not None
+            and current_frame.shape != self.camera_config.frame_shape_yuv
+        ):
+            current_frame = self.frame_manager.get_pinned(
+                frame_name, self.camera_config.frame_shape_yuv, frame_time
+            )
 
         tracked_objects = self.tracked_objects.copy()
         current_ids = set(current_detections.keys())

@@ -23,7 +23,7 @@ from frigate.config.camera.updater import (
     CameraConfigUpdateSubscriber,
 )
 from frigate.config.holder import ConfigHolder
-from frigate.const import REPLAY_CAMERA_PREFIX
+from frigate.const import MIN_SHM_FRAMES, REPLAY_CAMERA_PREFIX, RUNTIME_SHM_FRAMES
 from frigate.models import Regions
 from frigate.notices import raise_notice, resolve_notice
 from frigate.object_detection.util import create_detection_input_shm
@@ -296,6 +296,7 @@ class CameraMaintainer(threading.Thread):
         )
         self.shm_count = self.__calculate_shm_frame_count()
         self.camera_shm_counts: dict[str, int] = {}
+        self.camera_shm_slots: dict[str, set[str]] = {}
         self.camera_processes: dict[str, mp.Process | None] = {}
         self.capture_processes: dict[str, mp.Process | None] = {}
         self.capture_stop_events: dict[str, MpEvent] = {}
@@ -367,13 +368,20 @@ class CameraMaintainer(threading.Thread):
             f"frames for each camera in SHM"
         )
 
-        if shm_stats["shm_frame_count"] < 20:
+        if shm_stats["shm_frame_count"] < MIN_SHM_FRAMES:
             logger.warning(
                 f"The current SHM size of {shm_stats['total']}MB is too small, "
                 f"recommend increasing it to at least {shm_stats['min_shm']}MB."
             )
 
         return int(shm_stats["shm_frame_count"])
+
+    def _get_camera_shm_slots(self) -> dict[str, set[str]]:
+        slots: dict[str, set[str]] | None = getattr(self, "camera_shm_slots", None)
+        if slots is None:
+            slots = {}
+            self.camera_shm_slots = slots
+        return slots
 
     def _ensure_camera_frame_slots(
         self,
@@ -384,27 +392,57 @@ class CameraMaintainer(threading.Thread):
         reset_ledger: bool,
     ) -> None:
         """Ensure per-frame YUV SHM slots and frame-times ledger exist at the right size."""
+        camera_name = config.name or name
         frame_size = config.frame_shape_yuv[0] * config.frame_shape_yuv[1]
-        for i in range(count):
-            slot_name = f"{config.name}_frame{i}"
-            existing = self.frame_manager.shm_store.get(slot_name)
-            if existing is not None and existing.size == frame_size:
-                continue
-            if existing is not None:
-                self.frame_manager.delete(slot_name)
-            self.frame_manager.create(slot_name, frame_size)
+        is_real_shm = isinstance(self.frame_manager, SharedMemoryFrameManager)
+        tracked = self._get_camera_shm_slots().setdefault(camera_name, set())
 
-        ledger_name = f"{config.name}_frame_times"
+        for i in range(count):
+            slot_name = f"{camera_name}_frame{i}"
+            tracked.add(slot_name)
+            existing = self.frame_manager.shm_store.get(slot_name)
+            if existing is not None:
+                if not reset_ledger and existing.size == frame_size:
+                    continue
+                self.frame_manager.delete(slot_name)
+            elif is_real_shm:
+                try:
+                    existing_size: int | None = os.stat(f"/dev/shm/{slot_name}").st_size
+                except FileNotFoundError:
+                    existing_size = None
+                if existing_size is not None:
+                    if not reset_ledger and existing_size == frame_size:
+                        continue
+                    self.frame_manager.delete(slot_name)
+
+            self.frame_manager.create(slot_name, frame_size)
+            if is_real_shm:
+                # Close the creator handle immediately so lock_slot(replace=True)
+                # does not keep replaced unlinked inodes pinned in /dev/shm.
+                self.frame_manager.close(slot_name)
+
+        ledger_name = f"{camera_name}_frame_times"
+        tracked.add(ledger_name)
         ledger_size = max(count, 1) * 8
         existing_ledger = self.frame_manager.shm_store.get(ledger_name)
-        if (
-            reset_ledger
-            or existing_ledger is None
-            or existing_ledger.size != ledger_size
-        ):
+        reuse_ledger = False
+        if not reset_ledger:
+            if existing_ledger is not None and existing_ledger.size == ledger_size:
+                reuse_ledger = True
+            elif is_real_shm:
+                try:
+                    reuse_ledger = (
+                        os.stat(f"/dev/shm/{ledger_name}").st_size == ledger_size
+                    )
+                except FileNotFoundError:
+                    reuse_ledger = False
+
+        if not reuse_ledger:
             # a leftover ledger from an unclean exit may be the wrong length
             self.frame_manager.delete(ledger_name)
             self.frame_manager.create(ledger_name, ledger_size)
+            if is_real_shm:
+                self.frame_manager.close(ledger_name)
 
     def __start_camera_processor(
         self,
@@ -482,7 +520,14 @@ class CameraMaintainer(threading.Thread):
         if reuse_shm and name in self.camera_shm_counts:
             count = self.camera_shm_counts[name]
         else:
-            count = 10 if runtime else self.shm_count
+            if runtime:
+                count = (
+                    min(self.shm_count, RUNTIME_SHM_FRAMES)
+                    if self.shm_count > 0
+                    else RUNTIME_SHM_FRAMES
+                )
+            else:
+                count = self.shm_count
             self.camera_shm_counts[name] = count
 
         self._ensure_camera_frame_slots(name, config, count, reset_ledger=not reuse_shm)
@@ -637,12 +682,14 @@ class CameraMaintainer(threading.Thread):
         have been joined - they no longer hold mappings, so unlink frees
         the segments immediately. Other long-lived processes that opened
         these slots will continue using their existing mappings until
-        they call frame_manager.get with a shape that no longer fits
-        (the get path drops and reopens stale refs).
+        they drop them or reopen by name.
         """
-        prefix = f"{camera}_frame"
-        names = [n for n in list(self.frame_manager.shm_store) if n.startswith(prefix)]
-        for name in names:
+        tracked = set(self._get_camera_shm_slots().pop(camera, set()))
+        for name in list(self.frame_manager.shm_store):
+            owner, _, suffix = name.rpartition("_frame")
+            if owner == camera and (suffix.isdigit() or suffix == "_times"):
+                tracked.add(name)
+        for name in sorted(tracked):
             try:
                 self.frame_manager.delete(name)
             except Exception as exc:
@@ -1147,6 +1194,7 @@ class CameraMaintainer(threading.Thread):
         self.tracker_stop_events.pop(camera, None)
         self.capture_heartbeats.pop(camera, None)
         self.camera_shm_counts.pop(camera, None)
+        self._get_camera_shm_slots().pop(camera, None)
         self.process_health.pop((camera, "capture"), None)
         self.process_health.pop((camera, "tracker"), None)
         resolve_notice("camera_process_backoff", camera)
@@ -1243,6 +1291,9 @@ class CameraMaintainer(threading.Thread):
         # ensure the camera processors are done
         for camera in list(self.camera_processes.keys()):
             self.__stop_camera_process(camera)
+
+        for camera in list(self._get_camera_shm_slots().keys()):
+            self.__unlink_camera_frame_slots(camera)
 
         self.update_subscriber.stop()
         self.frame_manager.cleanup()

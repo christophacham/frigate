@@ -23,10 +23,12 @@ import py3nvml.py3nvml as nvml
 import requests
 
 from frigate.const import (
+    DEFAULT_SHM_MAX_FRAMES,
     DRIVER_AMD,
     DRIVER_ENV_VAR,
     FFMPEG_HWACCEL_NVIDIA,
     FFMPEG_HWACCEL_VAAPI,
+    MIN_SHM_FRAMES,
     SHM_FRAMES_VAR,
 )
 from frigate.util.builtin import clean_camera_user_pass, escape_special_characters
@@ -2012,27 +2014,36 @@ def calculate_shm_requirements(config) -> dict:
 
     available_shm = total_mb - min_req_shm
     cam_total_frame_size = 0.0
+    camera_count = 0
 
     for camera in config.cameras.values():
         if camera.enabled_in_config and camera.detect.width and camera.detect.height:
-            cam_total_frame_size += round(
-                (camera.detect.width * camera.detect.height * 1.5 + 270480) / 1048576,
-                1,
-            )
+            cam_total_frame_size += (
+                camera.detect.width * camera.detect.height * 1.5
+            ) / 1048576
+            camera_count += 1
 
-    # leave room for 2 cameras that are added dynamically, if a user wants to add more cameras they may need to increase the SHM size and restart after adding them.
-    cam_total_frame_size += 2 * round(
-        (1280 * 720 * 1.5 + 270480) / 1048576,
-        1,
+    # leave room for 2 cameras that are added dynamically; if a user adds more
+    # cameras they may need to increase the SHM size and restart after adding them
+    cam_total_frame_size += 2 * (1280 * 720 * 1.5) / 1048576
+    camera_count += 2
+
+    # account for one 4KB frame-times ledger page per camera
+    ledger_overhead_mb = (camera_count * 4096) / 1048576
+    frame_budget_mb = max(0.0, available_shm - ledger_overhead_mb)
+
+    max_frames = max(
+        1, int(os.environ.get(SHM_FRAMES_VAR, str(DEFAULT_SHM_MAX_FRAMES)))
     )
-
     shm_frame_count = min(
-        int(os.environ.get(SHM_FRAMES_VAR, "50")),
-        int(available_shm / cam_total_frame_size),
+        max_frames,
+        int(frame_budget_mb / cam_total_frame_size) if cam_total_frame_size > 0 else 0,
     )
 
     # minimum required shm recommendation
-    min_shm = round(min_req_shm + cam_total_frame_size * 20)
+    min_shm = round(
+        min_req_shm + ledger_overhead_mb + cam_total_frame_size * MIN_SHM_FRAMES
+    )
 
     return {
         "total": total_mb,
@@ -2040,7 +2051,7 @@ def calculate_shm_requirements(config) -> dict:
         "free": free_mb,
         "mount_type": get_fs_type("/dev/shm"),
         "available": round(available_shm, 1),
-        "camera_frame_size": cam_total_frame_size,
+        "camera_frame_size": round(cam_total_frame_size, 2),
         "shm_frame_count": shm_frame_count,
         "min_shm": min_shm,
     }

@@ -525,7 +525,13 @@ class NorfairTracker(ObjectTracker):
 
         self.tracked_objects[id].update(obj)
 
-    def update_frame_times(self, frame_name: str, frame_time: float) -> None:
+    def update_frame_times(
+        self,
+        frame_name: str,
+        frame_time: float,
+        *,
+        yuv_frame: np.ndarray | None = None,
+    ) -> None:
         # if the object was there in the last frame, assume it's still there
         detections = [
             (
@@ -539,13 +545,17 @@ class NorfairTracker(ObjectTracker):
             for id, obj in self.tracked_objects.items()
             if self.disappeared[id] == 0
         ]
-        self.match_and_update(frame_name, frame_time, detections=detections)
+        self.match_and_update(
+            frame_name, frame_time, detections=detections, yuv_frame=yuv_frame
+        )
 
     def match_and_update(
         self,
         frame_name: str,
         frame_time: float,
         detections: list[tuple[Any, Any, Any, Any, Any, Any]],
+        *,
+        yuv_frame: np.ndarray | None = None,
     ) -> None:
         # Norfair can still be initializing or aging out a track that Frigate
         # doesn't see. PTZ also needs consecutive frames for camera motion.
@@ -563,14 +573,13 @@ class NorfairTracker(ObjectTracker):
 
         # Group detections by object type
         detections_by_type: dict[str, list[Detection]] = {}
-        yuv_frame: np.ndarray | None = None
 
-        if (
+        if yuv_frame is None and (
             self.camera_config.onvif.autotracking.enabled
             or self.detect_config.stationary.classifier
         ):
-            yuv_frame = self.frame_manager.get(
-                frame_name, self.camera_config.frame_shape_yuv
+            yuv_frame = self.frame_manager.get_pinned(
+                frame_name, self.camera_config.frame_shape_yuv, frame_time
             )
         for obj in detections:
             label = obj[0]
@@ -618,7 +627,11 @@ class NorfairTracker(ObjectTracker):
                 )
 
             coord_transformations = self.ptz_motion_estimator.motion_estimator(
-                detections, frame_name, frame_time, self.camera_name
+                detections,
+                frame_name,
+                frame_time,
+                self.camera_name,
+                yuv_frame=yuv_frame,
             )
 
         # Update all configured trackers

@@ -2,13 +2,16 @@
 
 import copy
 import datetime
+import functools
 import json
 import logging
 import os
+import queue
 import random
 import string
 import sys
 import threading
+from collections.abc import Callable
 from multiprocessing.synchronize import Event as MpEvent
 from pathlib import Path
 from typing import Any
@@ -48,6 +51,40 @@ THUMB_WIDTH = 320
 # seconds before a review item starts that a state classification change is
 # still attached to it, e.g. a garage door opening before the car is visible
 CLASSIFICATION_STATE_PRE_ROLL = 5
+
+
+def _write_cropped_thumbnail(
+    frame: np.ndarray,
+    region: tuple[int, int, int, int],
+    frame_path: str,
+) -> None:
+    """Render and write a cropped review thumbnail to disk."""
+    color_frame = cv2.cvtColor(frame, cv2.COLOR_YUV2BGR_I420)
+    color_frame = color_frame[region[1] : region[3], region[0] : region[2]]
+    width = int(THUMB_HEIGHT * color_frame.shape[1] / color_frame.shape[0])
+    thumb = cv2.resize(
+        color_frame, dsize=(width, THUMB_HEIGHT), interpolation=cv2.INTER_AREA
+    )
+    Path(frame_path).parent.mkdir(parents=True, exist_ok=True)
+    if not write_image(frame_path, thumb, [int(cv2.IMWRITE_WEBP_QUALITY), 60]):
+        logger.error("Failed to write review thumbnail to %s", frame_path)
+
+
+def _write_full_thumbnail(frame: np.ndarray, frame_path: str) -> None:
+    """Render and write a full-frame review thumbnail to disk."""
+    color_frame = cv2.cvtColor(frame, cv2.COLOR_YUV2BGR_I420)
+    width = int(THUMB_HEIGHT * color_frame.shape[1] / color_frame.shape[0])
+    thumb = cv2.resize(
+        color_frame, dsize=(width, THUMB_HEIGHT), interpolation=cv2.INTER_AREA
+    )
+    Path(frame_path).parent.mkdir(parents=True, exist_ok=True)
+    if not write_image(frame_path, thumb, [int(cv2.IMWRITE_WEBP_QUALITY), 60]):
+        logger.error("Failed to write review thumbnail to %s", frame_path)
+
+
+def _unlink_thumbnail(frame_path: str) -> None:
+    """Remove an obsolete review thumbnail from disk."""
+    Path(frame_path).unlink(missing_ok=True)
 
 
 class PendingReviewSegment:
@@ -118,6 +155,7 @@ class PendingReviewSegment:
         camera_config: CameraConfig,
         frame: np.ndarray,
         objects: list[dict[str, Any]],
+        io_submit: Callable[[Callable[[], None]], None] | None = None,
     ) -> None:
         min_x = camera_config.frame_shape[1]
         min_y = camera_config.frame_shape[0]
@@ -140,36 +178,28 @@ class PendingReviewSegment:
             return
 
         self.frame_active_count = len(objects)
-        color_frame = cv2.cvtColor(frame, cv2.COLOR_YUV2BGR_I420)
-        color_frame = color_frame[region[1] : region[3], region[0] : region[2]]
-        width = int(THUMB_HEIGHT * color_frame.shape[1] / color_frame.shape[0])
-        self._frame = cv2.resize(
-            color_frame, dsize=(width, THUMB_HEIGHT), interpolation=cv2.INTER_AREA
+        self.thumb_time = datetime.datetime.now().timestamp()
+        self.has_frame = True
+        task = functools.partial(
+            _write_cropped_thumbnail, frame, region, self.frame_path
         )
+        if io_submit is not None:
+            io_submit(task)
+        else:
+            task()
 
-        if self._frame is not None:
-            self.thumb_time = datetime.datetime.now().timestamp()
-            self.has_frame = True
-            Path(self.frame_path).parent.mkdir(parents=True, exist_ok=True)
-            if not write_image(
-                self.frame_path, self._frame, [int(cv2.IMWRITE_WEBP_QUALITY), 60]
-            ):
-                logger.error("Failed to write review thumbnail to %s", self.frame_path)
-
-    def save_full_frame(self, camera_config: CameraConfig, frame: np.ndarray) -> None:
-        color_frame = cv2.cvtColor(frame, cv2.COLOR_YUV2BGR_I420)
-        width = int(THUMB_HEIGHT * color_frame.shape[1] / color_frame.shape[0])
-        self._frame = cv2.resize(
-            color_frame, dsize=(width, THUMB_HEIGHT), interpolation=cv2.INTER_AREA
-        )
-
-        if self._frame is not None:
-            self.has_frame = True
-            Path(self.frame_path).parent.mkdir(parents=True, exist_ok=True)
-            if not write_image(
-                self.frame_path, self._frame, [int(cv2.IMWRITE_WEBP_QUALITY), 60]
-            ):
-                logger.error("Failed to write review thumbnail to %s", self.frame_path)
+    def save_full_frame(
+        self,
+        camera_config: CameraConfig,
+        frame: np.ndarray,
+        io_submit: Callable[[Callable[[], None]], None] | None = None,
+    ) -> None:
+        self.has_frame = True
+        task = functools.partial(_write_full_thumbnail, frame, self.frame_path)
+        if io_submit is not None:
+            io_submit(task)
+        else:
+            task()
 
     def get_data(self, ended: bool) -> dict:
         end_time = None
@@ -304,26 +334,49 @@ class ReviewSegmentMaintainer(threading.Thread):
         # clear ongoing review segments from last instance
         self.requestor.send_data(CLEAR_ONGOING_REVIEW_SEGMENTS, "")
 
+    def _submit_io(self, task: Callable[[], None]) -> None:
+        """Run review disk/RPC work on the ordered FIFO worker when active."""
+        io_queue: queue.Queue[Callable[[], None] | None] | None = getattr(
+            self, "_io_queue", None
+        )
+        if io_queue is not None:
+            io_queue.put(task)
+        else:
+            task()
+
+    def _send_review_io(
+        self,
+        camera: str,
+        segment_data: dict[str, Any],
+        review_update: dict[str, Any],
+        status: str,
+    ) -> None:
+        """Publish review segment updates to DB, MQTT, and review subscribers."""
+        self.requestor.send_data(UPSERT_REVIEW_SEGMENT, segment_data)
+        self.requestor.send_data("reviews", json.dumps(review_update))
+        self.review_publisher.publish(review_update, camera)  # type: ignore[arg-type]
+        self.requestor.send_data(f"{camera}/review_status", status)
+
     def _publish_segment_start(
         self,
         segment: PendingReviewSegment,
     ) -> None:
         """New segment."""
         new_data = segment.get_data(ended=False)
-        self.requestor.send_data(UPSERT_REVIEW_SEGMENT, new_data)
         start_data = {k: v for k, v in new_data.items()}
         review_update = {
             "type": "new",
             "before": start_data,
             "after": start_data,
         }
-        self.requestor.send_data(
-            "reviews",
-            json.dumps(review_update),
-        )
-        self.review_publisher.publish(review_update, segment.camera)  # type: ignore[arg-type]
-        self.requestor.send_data(
-            f"{segment.camera}/review_status", segment.severity.value.upper()
+        self._submit_io(
+            functools.partial(
+                self._send_review_io,
+                segment.camera,
+                new_data,
+                review_update,
+                segment.severity.value.upper(),
+            )
         )
 
     def _publish_segment_update(
@@ -336,22 +389,24 @@ class ReviewSegmentMaintainer(threading.Thread):
     ) -> None:
         """Update segment."""
         if frame is not None:
-            segment.update_frame(camera_config, frame, objects)
+            segment.update_frame(
+                camera_config, frame, objects, io_submit=self._submit_io
+            )
 
         new_data = segment.get_data(ended=False)
-        self.requestor.send_data(UPSERT_REVIEW_SEGMENT, new_data)
         review_update = {
             "type": "update",
             "before": {k: v for k, v in prev_data.items()},
             "after": {k: v for k, v in new_data.items()},
         }
-        self.requestor.send_data(
-            "reviews",
-            json.dumps(review_update),
-        )
-        self.review_publisher.publish(review_update, segment.camera)  # type: ignore[arg-type]
-        self.requestor.send_data(
-            f"{segment.camera}/review_status", segment.severity.value.upper()
+        self._submit_io(
+            functools.partial(
+                self._send_review_io,
+                segment.camera,
+                new_data,
+                review_update,
+                segment.severity.value.upper(),
+            )
         )
 
     def _publish_segment_end(
@@ -362,19 +417,21 @@ class ReviewSegmentMaintainer(threading.Thread):
         """End segment."""
         final_data = segment.get_data(ended=True)
         end_time = final_data[ReviewSegment.end_time.name]
-        self.requestor.send_data(UPSERT_REVIEW_SEGMENT, final_data)
         review_update = {
             "type": "end",
             "before": {k: v for k, v in prev_data.items()},
             "after": {k: v for k, v in final_data.items()},
         }
-        self.requestor.send_data(
-            "reviews",
-            json.dumps(review_update),
-        )
-        self.review_publisher.publish(review_update, segment.camera)  # type: ignore[arg-type]
-        self.requestor.send_data(f"{segment.camera}/review_status", "NONE")
         self.active_review_segments[segment.camera] = None
+        self._submit_io(
+            functools.partial(
+                self._send_review_io,
+                segment.camera,
+                final_data,
+                review_update,
+                "NONE",
+            )
+        )
         return end_time
 
     def _activate_segment(self, segment: PendingReviewSegment) -> None:
@@ -518,7 +575,7 @@ class ReviewSegmentMaintainer(threading.Thread):
         if len(objects) <= pending.frame_active_count:
             return
 
-        yuv_frame = self.frame_manager.get(
+        yuv_frame = self.frame_manager.get_pinned(
             frame_name, camera_config.frame_shape_yuv, frame_time
         )
 
@@ -526,7 +583,9 @@ class ReviewSegmentMaintainer(threading.Thread):
             logger.debug(f"Failed to get frame {frame_name} from SHM")
             return
 
-        pending.update_frame(camera_config, yuv_frame, objects)
+        pending.update_frame(
+            camera_config, yuv_frame, objects, io_submit=self._submit_io
+        )
 
     def update_existing_segment(
         self,
@@ -573,7 +632,9 @@ class ReviewSegmentMaintainer(threading.Thread):
                         if zone not in segment.zones:
                             segment.zones.append(zone)
 
-                    Path(pending.frame_path).unlink(missing_ok=True)
+                    self._submit_io(
+                        functools.partial(_unlink_thumbnail, pending.frame_path)
+                    )
                     should_update_state = True
 
                 segment.pending_detections = []
@@ -624,7 +685,7 @@ class ReviewSegmentMaintainer(threading.Thread):
             if should_update_state:
                 try:
                     if should_update_image:
-                        yuv_frame = self.frame_manager.get(
+                        yuv_frame = self.frame_manager.get_pinned(
                             frame_name, camera_config.frame_shape_yuv, frame_time
                         )
 
@@ -647,7 +708,7 @@ class ReviewSegmentMaintainer(threading.Thread):
         if not has_activity:
             if not segment.has_frame:
                 try:
-                    yuv_frame = self.frame_manager.get(
+                    yuv_frame = self.frame_manager.get_pinned(
                         frame_name, camera_config.frame_shape_yuv, frame_time
                     )
 
@@ -655,7 +716,9 @@ class ReviewSegmentMaintainer(threading.Thread):
                         logger.debug(f"Failed to get frame {frame_name} from SHM")
                         return
 
-                    segment.save_full_frame(camera_config, yuv_frame)
+                    segment.save_full_frame(
+                        camera_config, yuv_frame, io_submit=self._submit_io
+                    )
                     self._publish_segment_update(
                         segment, camera_config, None, [], prev_data
                     )
@@ -739,7 +802,7 @@ class ReviewSegmentMaintainer(threading.Thread):
                 self._activate_segment(new_segment)
 
                 try:
-                    yuv_frame = self.frame_manager.get(
+                    yuv_frame = self.frame_manager.get_pinned(
                         frame_name, camera_config.frame_shape_yuv, frame_time
                     )
 
@@ -748,13 +811,48 @@ class ReviewSegmentMaintainer(threading.Thread):
                         return
 
                     new_segment.update_frame(
-                        camera_config, yuv_frame, activity.get_all_objects()
+                        camera_config,
+                        yuv_frame,
+                        activity.get_all_objects(),
+                        io_submit=self._submit_io,
                     )
                     self._publish_segment_start(new_segment)
                 except FileNotFoundError:
                     return
 
     def run(self) -> None:
+        io_queue: queue.Queue[Callable[[], None] | None] = queue.Queue()
+        self._io_queue: queue.Queue[Callable[[], None] | None] | None = io_queue
+
+        def _io_loop() -> None:
+            while True:
+                task = io_queue.get()
+                if task is None:
+                    break
+                try:
+                    task()
+                except Exception:
+                    logger.exception("Error in review maintainer I/O worker")
+
+        io_worker = threading.Thread(
+            target=_io_loop,
+            name="review_maintainer_io",
+            daemon=True,
+        )
+        io_worker.start()
+
+        try:
+            self._run_loop()
+        finally:
+            io_queue.put(None)
+            io_worker.join(timeout=10)
+            self._io_queue = None
+            self.config_subscriber.stop()
+            self.requestor.stop()
+            self.detection_subscriber.stop()
+            logger.info("Exiting review maintainer...")
+
+    def _run_loop(self) -> None:
         while not self.stop_event.is_set():
             # check if there is an updated config
             updated_topics = self.config_subscriber.check_for_updates()
@@ -1042,8 +1140,3 @@ class ReviewSegmentMaintainer(threading.Thread):
                         logger.warning(
                             f"Dedicated LPR camera API has been called for {camera}, but detections are disabled. LPR events will not appear as a detection."
                         )
-
-        self.config_subscriber.stop()
-        self.requestor.stop()
-        self.detection_subscriber.stop()
-        logger.info("Exiting review maintainer...")

@@ -1,12 +1,14 @@
 """Handle outputting low res / fps preview segments from decoded frames."""
 
 import datetime
+import functools
 import logging
 import os
 import shutil
 import subprocess as sp
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -323,13 +325,13 @@ class PreviewRecorder:
         self.last_output_time = frame_time
         self.output_frames = []
 
-    def should_write_frame(
+    def _should_write_frame(
         self,
         current_tracked_objects: list[dict[str, Any]],
         motion_boxes: list[list[int]],
         frame_time: float,
     ) -> bool:
-        """Decide if this frame should be added to PREVIEW."""
+        """Pure check for whether this frame qualifies for PREVIEW output."""
         if not self.config.record.enabled:
             return False
 
@@ -339,25 +341,73 @@ class PreviewRecorder:
 
         preview_output_fps = 2 if any(o["label"] == "car" for o in active_objs) else 1
 
-        # limit output to 1 fps
+        # limit output to 1 fps (or 2 fps when an active car is present)
         if (frame_time - self.last_output_time) < 1 / preview_output_fps:
             return False
 
-        # send frame if a non-stationary object is in a zone
+        # send frame if a non-stationary object is active
         if len(active_objs) > 0:
-            self.last_output_time = frame_time
             return True
 
         if len(motion_boxes) > 0:
-            self.last_output_time = frame_time
             return True
 
         # ensure that at least 2 frames are written every minute
         if frame_time - self.last_output_time > 30:
+            return True
+
+        return False
+
+    def needs_frame(
+        self,
+        current_tracked_objects: list[dict[str, Any]],
+        motion_boxes: list[list[int]],
+        frame_time: float,
+    ) -> bool:
+        """Return whether write_data will consume pixel data for this frame."""
+        if frame_time >= self.segment_end and (
+            self.config.record.enabled or len(self.output_frames) > 0
+        ):
+            return True
+
+        if not self.config.record.enabled:
+            return False
+
+        if self.start_time == 0:
+            return True
+
+        return self._should_write_frame(
+            current_tracked_objects, motion_boxes, frame_time
+        )
+
+    def should_write_frame(
+        self,
+        current_tracked_objects: list[dict[str, Any]],
+        motion_boxes: list[list[int]],
+        frame_time: float,
+    ) -> bool:
+        """Decide if this frame should be added to PREVIEW."""
+        if self._should_write_frame(current_tracked_objects, motion_boxes, frame_time):
             self.last_output_time = frame_time
             return True
 
         return False
+
+    def _start_converter(self, frame_times: list[float]) -> None:
+        FFMpegConverter(
+            self.config,
+            frame_times,
+            self.requestor,
+        ).start()
+
+    def _copy_and_convert_offline(
+        self,
+        old_frame_path: str,
+        new_frame_path: str,
+        frame_times: list[float],
+    ) -> None:
+        shutil.copy(old_frame_path, new_frame_path)
+        self._start_converter(frame_times)
 
     def write_frame_to_cache(self, frame_time: float, frame: np.ndarray) -> None:
         # resize yuv frame
@@ -394,15 +444,18 @@ class PreviewRecorder:
         motion_boxes: list[list[int]],
         frame_time: float,
         frame: np.ndarray,
+        io_submit: Callable[[Callable[[], None]], None] | None = None,
     ) -> None:
         self.offline = False
+        submit = io_submit if io_submit is not None else lambda fn: fn()
 
         if self.start_time == 0:
             self.start_time = frame_time
+            self.last_output_time = frame_time
 
             if self.config.record.enabled:
                 self.output_frames.append(frame_time)
-                self.write_frame_to_cache(frame_time, frame)
+                submit(functools.partial(self.write_frame_to_cache, frame_time, frame))
 
             return
 
@@ -412,14 +465,14 @@ class PreviewRecorder:
                 # save last frame to ensure consistent duration
                 if self.config.record.enabled:
                     self.output_frames.append(frame_time)
-                    self.write_frame_to_cache(frame_time, frame)
+                    submit(
+                        functools.partial(self.write_frame_to_cache, frame_time, frame)
+                    )
 
                 # write the preview if any frames exist for this hour
-                FFMpegConverter(
-                    self.config,
-                    self.output_frames,
-                    self.requestor,
-                ).start()
+                submit(
+                    functools.partial(self._start_converter, list(self.output_frames))
+                )
             else:
                 logger.debug(
                     f"Not saving preview for {self.camera_name} because there are no saved frames."
@@ -430,19 +483,28 @@ class PreviewRecorder:
             # include first frame to ensure consistent duration
             if self.config.record.enabled:
                 self.output_frames.append(frame_time)
-                self.write_frame_to_cache(frame_time, frame)
+                submit(functools.partial(self.write_frame_to_cache, frame_time, frame))
 
             return
         elif self.should_write_frame(current_tracked_objects, motion_boxes, frame_time):
             self.output_frames.append(frame_time)
-            self.write_frame_to_cache(frame_time, frame)
+            submit(functools.partial(self.write_frame_to_cache, frame_time, frame))
             return
 
-    def flag_offline(self, frame_time: float) -> None:
+    def flag_offline(
+        self,
+        frame_time: float,
+        io_submit: Callable[[Callable[[], None]], None] | None = None,
+    ) -> None:
+        submit = io_submit if io_submit is not None else lambda fn: fn()
+
         if not self.offline:
-            self.write_frame_to_cache(
-                frame_time,
-                get_blank_yuv_frame(self.detect_width, self.detect_height),
+            submit(
+                functools.partial(
+                    self.write_frame_to_cache,
+                    frame_time,
+                    get_blank_yuv_frame(self.detect_width, self.detect_height),
+                )
             )
             self.offline = True
 
@@ -458,15 +520,17 @@ class PreviewRecorder:
                 self.camera_name, self.output_frames[-1]
             )
             new_frame_path = get_cache_image_name(self.camera_name, frame_time)
-            shutil.copy(old_frame_path, new_frame_path)
 
             # save last frame to ensure consistent duration
             self.output_frames.append(frame_time)
-            FFMpegConverter(
-                self.config,
-                self.output_frames,
-                self.requestor,
-            ).start()
+            submit(
+                functools.partial(
+                    self._copy_and_convert_offline,
+                    old_frame_path,
+                    new_frame_path,
+                    list(self.output_frames),
+                )
+            )
 
             self.reset_frame_cache(frame_time)
 

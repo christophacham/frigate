@@ -90,6 +90,8 @@ class PtzMotionEstimator:
         frame_name: str,
         frame_time: float,
         camera: str | None,
+        *,
+        yuv_frame: np.ndarray | None = None,
     ):
         # If we've just started up or returned to our preset, reset motion estimator for new tracking session
         if self.ptz_metrics.reset.is_set():
@@ -123,9 +125,10 @@ class PtzMotionEstimator:
                 f"{camera}: Motion estimator running - frame time: {frame_time}"
             )
 
-            yuv_frame = self.frame_manager.get(
-                frame_name, self.camera_config.frame_shape_yuv, frame_time
-            )
+            if yuv_frame is None:
+                yuv_frame = self.frame_manager.get_pinned(
+                    frame_name, self.camera_config.frame_shape_yuv, frame_time
+                )
 
             if yuv_frame is None:
                 self.coord_transformations = None

@@ -2,15 +2,14 @@ import React, { useState, useEffect } from "react";
 import Admonition from "@theme/Admonition";
 import styles from "./styles.module.css";
 
-// follows calculate_shm_requirements() in frigate/util/services.py, but sizes
-// for 25 frames so float rounding can't land under its 20 frame warning
+// follows calculate_shm_requirements() in frigate/util/services.py:
+// each camera defaults to a 4-frame pinned ring plus one 4KB frame-times ledger
 const MB = 1048576;
 const RESERVED_MB = 50; // logs + nginx cache
-const TARGET_FRAMES = 25;
-const DEFAULT_FRAMES = 50;
+const TARGET_FRAMES = 4;
+const DEFAULT_FRAMES = 4;
 
-const frameMb = (width, height) =>
-  Math.round(((width * height * 1.5 + 270480) / MB) * 10) / 10;
+const frameMb = (width, height) => (width * height * 1.5) / MB;
 
 // room for 2 cameras added at runtime, sized as 720p
 const addedCamerasMb = 2 * frameMb(1280, 720);
@@ -161,8 +160,8 @@ const ShmCalculator = () => {
               <strong>Per Camera:</strong> {formatWithUnit(singleCameraShm)}
             </p>
             <p>
-              <strong>Formula:</strong> (width × height × 1.5 + 270480) ÷
-              1048576 × {TARGET_FRAMES} frames
+              <strong>Formula:</strong> (width × height × 1.5) ÷ 1048576 ×{" "}
+              {TARGET_FRAMES} frames
             </p>
             <p>
               <strong>Room for 2 Added Cameras:</strong>{" "}
